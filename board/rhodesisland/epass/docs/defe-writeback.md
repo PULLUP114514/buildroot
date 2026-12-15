@@ -1,0 +1,41 @@
+# Laowu 双屏的 DEFE 独立回写（0040）
+
+实验模式保留 LCD 的 DRM 接口和原应用。TV OUT 继续独占 DEBE 和 TCON1，显示 PAL 终端。根据[全志 F1C200s 用户手册 v1.0 第 196–206 页](https://linux-sunxi.org/images/2/21/Allwinner_F1C200s_User_Manual_V1.0.pdf#page=196)，DEFE 的帧控制寄存器可以选择只写 DRAM。驱动设置 bit 11，使用原来的缩放系数和 BT.601 矩阵，把一层 NV12 缩放并转换为紧密排列的 32 位 ARGB。DEFE 的回写地址以字节为单位，与 [DEBE 抓帧](debe-capture.md) 的位地址不同。两者分开申请缓冲，使用 DRM 主设备的 DMA 地址。
+
+## 能力和代价
+
+- 每次 DRM 提交最多有一层 NV12 走 DEFE。其余图层仍按原有顺序合成，CPU 负责把回写结果转换成 RGB565、处理透明度、叠加界面和电量图标，最后由 DDMA 送到 TCON0。无需改变应用或占用第二个 DRM master。
+- 支持线性和 Allwinner MB32。源图从 (0,0) 开始，宽高须为 16 到 2048 的偶数。行距不超过 4096 字节。线性地址和行距按 4 字节对齐，MB32 按 32 字节对齐。输出宽 16 到 360 且为 4 的倍数，高 16 到 640。每个方向允许缩小或放大最多 16 倍。可在 LCD 边缘裁掉超出屏幕的部分。现有 DRM 缓冲检查仍生效，必须能给 CPU 映射。
+- 不满足条件的层沿用软件路径。硬件自检或运行失败时停用 DEFE，当前提交仍会尝试软件合成。DEFE 重用一块 929792 字节的连续 DMA 缓冲。等待和额外的内存读写可能抵消加速收益。LCD 仍使用单缓冲，存在撕裂和掉帧风险，实测前没有帧率结论。
+
+## 板端验证
+
+启动 `screen=laowu_dual` 并传入 `sun4i_tcon.writeback=1`。启动时先把 64×64 的 MB32 红蓝白黑测试图回写成 32×32，确认硬件空闲、首尾像素 alpha 为 255、四个色块中心正确、末尾保护字完好，才允许视频层使用 DEFE。每帧等待回写最多约 30 ms，检查忙标志、首尾和保护字。该检查不能发现所有内部坏点。
+
+用串口 root shell 在同一段视频播放期间做对照。先记下两次状态，关闭加速后看同一场景，最后重新自检。
+
+```sh
+cd /sys/class/graphics/fb0/device || exit 1
+cat defe_writeback
+sleep 2
+cat defe_writeback
+echo 0 > defe_writeback
+sleep 2
+cat defe_writeback
+echo 1 > defe_writeback
+cat defe_writeback
+```
+
+| 字段 | 读法 |
+| --- | --- |
+| ready、tests | 1 表示已通过自检并启用。tests 记录实际发起的自检次数。已启用时写 1 不重复测试。 |
+| frames、skipped | frames 持续增加才能确认视频在走回写。skipped 记录尝试转换但条件不匹配的次数。纯菜单或已关闭时两者可保持不变。 |
+| faults、error | 故障计数及最近错误码。超时为 -110，测试图不符为 -84，保护字改变为 -75。重新启用成功后 error 清零。 |
+| status、irq、pinned | 最近的硬件状态及中断寄存器快照。pinned=1 表示停机与复位均无法确认安全，缓冲保留到重启。 |
+| wb_us、compose_us、peak_us | 最近一次视频回写耗时、最近一次整帧合成耗时及合成耗时峰值，单位为微秒。合成耗时包含回写等待，关闭后 wb_us 会保留旧值。 |
+
+若出现错误，保存状态和 `dmesg`。写 0 可关闭加速并尝试释放缓冲，保持双屏。删除命令行中的回写参数并重启会同时关闭 DEBE 抓帧入口。另见[双屏 DRM 限制](dual-drm.md)。
+
+## 离线回归
+
+仓库根目录运行 `board/rhodesisland/epass/tests/defe-writeback.sh`。脚本提取构建目录里的任务筛选、测试图、轮询和混合代码，用模拟寄存器检验成功、空帧、超时、颜色错误、越界、尾像素缺失和回退分支。主机启用 UBSan，有交叉编译器和 qemu-arm 时再跑 ARM 版。实际寄存器配置、时钟、颜色和带宽仍须上板确认。

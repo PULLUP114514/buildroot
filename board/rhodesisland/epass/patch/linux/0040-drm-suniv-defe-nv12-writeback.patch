@@ -1,0 +1,691 @@
+--- a/drivers/gpu/drm/sun4i/Makefile
++++ b/drivers/gpu/drm/sun4i/Makefile
+@@ -39,4 +39,4 @@
+ obj-$(CONFIG_DRM_SUN8I_DW_HDMI)	+= sun8i-drm-hdmi.o
+ obj-$(CONFIG_DRM_SUN8I_MIXER)	+= sun8i-mixer.o
+ obj-$(CONFIG_DRM_SUN8I_TCON_TOP) += sun8i_tcon_top.o
+-sun4i-tcon-$(CONFIG_SHIROGANE_TCON_DDMA) += suniv_compose.o suniv_capture.o
++sun4i-tcon-$(CONFIG_SHIROGANE_TCON_DDMA) += suniv_compose.o suniv_capture.o suniv_scaler.o
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -1176,8 +1176,10 @@
+ 			   SUN4I_TCON1_CTL_SRC_SEL_MASK | SUN4I_TCON1_CTL_TCON_ENABLE,
+ 			   SUN4I_TCON1_CTL_TCON_ENABLE);
+ 	LaowuPalEnable(tcon, true);
+-	if (LaowuWriteback)
++	if (LaowuWriteback) {
+ 		LaowuCaptureInit(tcon);
++		LaowuFeInit(tcon);
++	}
+ 	dev_info(dev, "dual LCD fb%d 24 MHz DDMA, TV fb%d PAL 13.5 MHz DEBE\n",
+ 		 tcon->lcd->node, tcon->tv->node);
+ 	return 0;
+@@ -1198,8 +1200,10 @@
+ 
+ static void LaowuDualStop(struct sun4i_tcon *tcon)
+ {
+-	if (LaowuWriteback)
++	if (LaowuWriteback) {
++		LaowuFeExit(tcon);
+ 		LaowuCaptureExit(tcon);
++	}
+ 	LaowuPalEnable(tcon, false);
+ 	regmap_update_bits(tcon->regs, SUN4I_TCON1_CTL_REG,
+ 			   SUN4I_TCON1_CTL_TCON_ENABLE, 0);
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.h
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+@@ -239,6 +239,7 @@
+ 
+ struct sun4i_tcon {
+ 	struct LaowuCapture *capture;
++	struct LaowuScaler *scaler;
+ 	void __iomem			*base;
+ 	struct fb_info			*lcd, *tv;
+ 	u32 lcd_palette[256];
+--- a/drivers/gpu/drm/sun4i/suniv_dual.h
++++ b/drivers/gpu/drm/sun4i/suniv_dual.h
+@@ -10,6 +10,17 @@
+ 
+ #if IS_ENABLED(CONFIG_SHIROGANE_TCON_DDMA) && IS_BUILTIN(CONFIG_DRM_SUN4I_BACKEND)
+ #define LAOWU_DUAL
++struct sun4i_frontend;
++struct LaowuScaler;
++struct LaowuJob;
++struct drm_plane_state;
++
++int LaowuFeProgram(struct sun4i_frontend *fe, const struct LaowuJob *j);
++void LaowuFeInit(struct sun4i_tcon *tcon);
++void LaowuFeExit(struct sun4i_tcon *tcon);
++void LaowuFeBegin(struct LaowuScaler *sc);
++void LaowuFeEnd(struct LaowuScaler *sc);
++const u32 *LaowuFeConvert(struct LaowuScaler *sc, struct drm_plane_state *s);
+ void LaowuCaptureInit(struct sun4i_tcon *tcon);
+ void LaowuCaptureExit(struct sun4i_tcon *tcon);
+ int LaowuPalInit(struct sun4i_tcon *tcon, struct drm_display_mode *mode);
+--- a/drivers/gpu/drm/sun4i/suniv_compose.c
++++ b/drivers/gpu/drm/sun4i/suniv_compose.c
+@@ -10,6 +10,7 @@
+ #include "sun4i_crtc.h"
+ #include "sun4i_tcon.h"
+ #include "suniv_pixels.h"
++#include "suniv_scaler.h"
+ 
+ #ifdef LAOWU_DUAL
+ struct LaowuPlane {
+@@ -18,6 +19,7 @@
+ 	struct dma_buf *buf[2];
+ 	u32 step_x, step_y;
+ 	int left, right, top, bottom;
++	const u32 *video;
+ };
+ 
+ /* Validate before swapping state. GEM's generic size test assumes linear rows. */
+@@ -129,6 +131,9 @@
+ 	struct LaowuPlane layers[4] = {};
+ 	struct drm_plane *plane;
+ 	int i, j, y;
++	bool video_used = false;
++
++	LaowuFeBegin(tcon->scaler);
+ 
+ 	drm_for_each_plane_mask(plane, crtc->dev, crtc->state->plane_mask) {
+ 		struct drm_plane_state *s = plane->state;
+@@ -143,6 +148,17 @@
+ 			continue;
+ 		p->step_x = s->src_w / s->crtc_w;
+ 		p->step_y = s->src_h / s->crtc_h;
++		/* Use one scratch image per commit, before requesting CPU access
++		 * to the original buffer. Other NV12 planes use the existing path.
++		 */
++		if (!video_used && fb->format->format == DRM_FORMAT_NV12) {
++			p->video = LaowuFeConvert(tcon->scaler, s);
++			if (p->video) {
++				p->s = s;
++				video_used = true;
++				continue;
++			}
++		}
+ 		if (fb->format->format == DRM_FORMAT_C8)
+ 			LaowuPalette(tcon->lcd_palette);
+ 		for (i = 0; i < fb->format->num_planes; i++) {
+@@ -168,7 +184,16 @@
+ 		for (i = 0; i < ARRAY_SIZE(layers); i++) {
+ 			struct LaowuPlane *p = &layers[i];
+ 
+-			if (p->s && y >= p->top && y < p->bottom)
++			if (!p->s || y < p->top || y >= p->bottom)
++				continue;
++			if (p->video) {
++				const struct drm_plane_state *s = p->s;
++				u32 start = (y - s->crtc_y) * s->crtc_w +
++					    (p->left - s->crtc_x);
++
++				LaowuVideoRow(tcon->lcd_row + p->left, p->video + start,
++					       p->right - p->left, s->alpha >> 8);
++			} else
+ 				LaowuRow(p, y, tcon->lcd_row, tcon->lcd_palette);
+ 		}
+ 		LaowuWriteRow(lcd, y, tcon->lcd_row);
+@@ -181,5 +206,6 @@
+ 		for (j = 0; j < 2; j++)
+ 			if (layers[i].buf[j])
+ 				dma_buf_end_cpu_access(layers[i].buf[j], DMA_FROM_DEVICE);
++	LaowuFeEnd(tcon->scaler);
+ }
+ #endif
+--- a/drivers/gpu/drm/sun4i/sun4i_frontend.c
++++ b/drivers/gpu/drm/sun4i/sun4i_frontend.c
+@@ -23,6 +23,8 @@
+ #include "sun4i_drv.h"
+ #include "sun4i_frontend.h"
+ #include "sun4i_frontend_coef.h"
++#include "suniv_dual.h"
++#include "suniv_scaler.h"
+ 
+ /*
+  * These coefficients are taken from the A33 BSP from Allwinner.
+@@ -79,10 +81,11 @@
+  * writes race the scaler and it produces snow -- that missing handshake is
+  * the actual fix here.
+  */
+-static void sun4i_frontend_scaler_setup(struct sun4i_frontend *frontend,
++static int sun4i_frontend_scaler_setup(struct sun4i_frontend *frontend,
+ 					u32 h0_scale, u32 v0_scale,
+ 					u32 h1_scale, u32 v1_scale)
+ {
++	int ret = 0;
+ 	u32 h0 = 512 + sun4i_frontend_coef_ofst(h0_scale) * 64;
+ 	u32 v0 = sun4i_frontend_coef_ofst(v0_scale) * 32;
+ 	u32 h1 = 512 + sun4i_frontend_coef_ofst(h1_scale) * 64;
+@@ -91,7 +94,6 @@
+ 
+ 	if (frontend->data->has_coef_access_ctrl) {
+ 		u32 val;
+-		int ret;
+ 
+ 		regmap_write_bits(frontend->regs, SUN4I_FRONTEND_FRM_CTRL_REG,
+ 				  SUN4I_FRONTEND_FRM_CTRL_COEF_ACCESS_CTRL,
+@@ -126,6 +128,7 @@
+ 				  SUN4I_FRONTEND_FRM_CTRL_REG,
+ 				  SUN4I_FRONTEND_FRM_CTRL_COEF_RDY,
+ 				  SUN4I_FRONTEND_FRM_CTRL_COEF_RDY);
++	return ret;
+ }
+ 
+ static void sun4i_frontend_scaler_init(struct sun4i_frontend *frontend)
+@@ -430,13 +433,10 @@
+ }
+ EXPORT_SYMBOL(sun4i_frontend_format_is_supported);
+ 
+-int sun4i_frontend_update_formats(struct sun4i_frontend *frontend,
+-				  struct drm_plane *plane, uint32_t out_fmt)
++static int SunivSetFormat(struct sun4i_frontend *frontend,
++			  const struct drm_format_info *format,
++			  u64 modifier, u32 out_fmt)
+ {
+-	struct drm_plane_state *state = plane->state;
+-	struct drm_framebuffer *fb = state->fb;
+-	const struct drm_format_info *format = fb->format;
+-	uint64_t modifier = fb->modifier;
+ 	unsigned int ch1_phase_idx;
+ 	u32 out_fmt_val;
+ 	u32 in_fmt_val, in_mod_val, in_ps_val;
+@@ -521,25 +521,24 @@
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL(sun4i_frontend_update_formats);
+ 
+-void sun4i_frontend_update_coord(struct sun4i_frontend *frontend,
+-				 struct drm_plane *plane)
++int sun4i_frontend_update_formats(struct sun4i_frontend *frontend,
++				  struct drm_plane *plane, uint32_t out_fmt)
+ {
+-	struct drm_plane_state *state = plane->state;
+-	struct drm_framebuffer *fb = state->fb;
+-	uint32_t luma_width, luma_height;
+-	uint32_t chroma_width, chroma_height;
++	struct drm_framebuffer *fb = plane->state->fb;
+ 
+-	/* Set height and width */
+-	DRM_DEBUG_DRIVER("Frontend size W: %u H: %u\n",
+-			 state->crtc_w, state->crtc_h);
++	return SunivSetFormat(frontend, fb->format, fb->modifier, out_fmt);
++}
++EXPORT_SYMBOL(sun4i_frontend_update_formats);
+ 
+-	luma_width = state->src_w >> 16;
+-	luma_height = state->src_h >> 16;
++static int SunivSetScale(struct sun4i_frontend *frontend,
++			 const struct drm_format_info *format, u32 luma_width,
++			 u32 luma_height, u32 width, u32 height)
++{
++	u32 chroma_width, chroma_height;
+ 
+-	chroma_width = DIV_ROUND_UP(luma_width, fb->format->hsub);
+-	chroma_height = DIV_ROUND_UP(luma_height, fb->format->vsub);
++	chroma_width = DIV_ROUND_UP(luma_width, format->hsub);
++	chroma_height = DIV_ROUND_UP(luma_height, format->vsub);
+ 
+ 	regmap_write(frontend->regs, SUN4I_FRONTEND_CH0_INSIZE_REG,
+ 		     SUN4I_FRONTEND_INSIZE(luma_height, luma_width));
+@@ -547,33 +546,70 @@
+ 		     SUN4I_FRONTEND_INSIZE(chroma_height, chroma_width));
+ 
+ 	regmap_write(frontend->regs, SUN4I_FRONTEND_CH0_OUTSIZE_REG,
+-		     SUN4I_FRONTEND_OUTSIZE(state->crtc_h, state->crtc_w));
++		     SUN4I_FRONTEND_OUTSIZE(height, width));
+ 	regmap_write(frontend->regs, SUN4I_FRONTEND_CH1_OUTSIZE_REG,
+-		     SUN4I_FRONTEND_OUTSIZE(state->crtc_h, state->crtc_w));
++		     SUN4I_FRONTEND_OUTSIZE(height, width));
+ 
+ 	regmap_write(frontend->regs, SUN4I_FRONTEND_CH0_HORZFACT_REG,
+-		     (luma_width << 16) / state->crtc_w);
++		     (luma_width << 16) / width);
+ 	regmap_write(frontend->regs, SUN4I_FRONTEND_CH1_HORZFACT_REG,
+-		     (chroma_width << 16) / state->crtc_w);
++		     (chroma_width << 16) / width);
+ 
+ 	regmap_write(frontend->regs, SUN4I_FRONTEND_CH0_VERTFACT_REG,
+-		     (luma_height << 16) / state->crtc_h);
++		     (luma_height << 16) / height);
+ 	regmap_write(frontend->regs, SUN4I_FRONTEND_CH1_VERTFACT_REG,
+-		     (chroma_height << 16) / state->crtc_h);
++		     (chroma_height << 16) / height);
+ 
+ 	/* Reload the FIR kernels to match the actual scaling ratio. */
+-	sun4i_frontend_scaler_setup(frontend,
+-				    (luma_width << 3) / state->crtc_w,
+-				    (luma_height << 3) / state->crtc_h,
+-				    (chroma_width << 3) / state->crtc_w,
+-				    (chroma_height << 3) / state->crtc_h);
++	return sun4i_frontend_scaler_setup(frontend,
++				    (luma_width << 3) / width,
++				    (luma_height << 3) / height,
++				    (chroma_width << 3) / width,
++				    (chroma_height << 3) / height);
++}
+ 
++void sun4i_frontend_update_coord(struct sun4i_frontend *frontend,
++				 struct drm_plane *plane)
++{
++	struct drm_plane_state *state = plane->state;
++
++	SunivSetScale(frontend, state->fb->format, state->src_w >> 16,
++		      state->src_h >> 16, state->crtc_w, state->crtc_h);
+ 	regmap_write_bits(frontend->regs, SUN4I_FRONTEND_FRM_CTRL_REG,
+ 			  SUN4I_FRONTEND_FRM_CTRL_REG_RDY,
+ 			  SUN4I_FRONTEND_FRM_CTRL_REG_RDY);
+ }
+ EXPORT_SYMBOL(sun4i_frontend_update_coord);
+ 
++#ifdef LAOWU_DUAL
++/* Reuse the panel path's phase, CSC and polyphase kernels. Leave register
++ * latching to the writeback caller so no partially set-up frame is started.
++ */
++int LaowuFeProgram(struct sun4i_frontend *fe, const struct LaowuJob *j)
++{
++	const struct drm_format_info *nv12 = drm_format_info(DRM_FORMAT_NV12);
++	u32 y = j->pitch_y, uv = j->pitch_uv, off = 0;
++	int ret;
++
++	ret = SunivSetFormat(fe, nv12, j->tiled ? DRM_FORMAT_MOD_ALLWINNER_TILED :
++			     DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XRGB8888);
++	if (ret)
++		return ret;
++	if (j->tiled) {
++		y = SUN4I_FRONTEND_LINESTRD_TILED(y);
++		uv = SUN4I_FRONTEND_LINESTRD_TILED(uv);
++		off = SUN4I_FRONTEND_TB_OFF_X1((j->width - 1) & 31);
++	}
++	regmap_write(fe->regs, SUN4I_FRONTEND_TB_OFF0_REG, off);
++	regmap_write(fe->regs, SUN4I_FRONTEND_TB_OFF1_REG, off);
++	regmap_write(fe->regs, SUN4I_FRONTEND_LINESTRD0_REG, y);
++	regmap_write(fe->regs, SUN4I_FRONTEND_LINESTRD1_REG, uv);
++	regmap_write(fe->regs, SUN4I_FRONTEND_BUF_ADDR0_REG, j->y);
++	regmap_write(fe->regs, SUN4I_FRONTEND_BUF_ADDR1_REG, j->uv);
++	return SunivSetScale(fe, nv12, j->width, j->height, j->out_w, j->out_h);
++}
++#endif
++
+ int sun4i_frontend_enable(struct sun4i_frontend *frontend)
+ {
+ 	regmap_write_bits(frontend->regs, SUN4I_FRONTEND_FRM_CTRL_REG,
+--- a/drivers/gpu/drm/sun4i/suniv_scaler.h
++++ b/drivers/gpu/drm/sun4i/suniv_scaler.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SUNIV_SCALER_H
++#define SUNIV_SCALER_H
++#include "suniv_pixels.h"
++
++/* NV12 input addresses and pitches are bytes on the DE bus. */
++struct LaowuJob {
++	u32 y, uv, pitch_y, pitch_uv;
++	u32 width, height, out_w, out_h;
++	bool tiled;
++};
++
++static inline bool LaowuJobFits(const struct LaowuJob *j)
++{
++	/* No output pitch register on suniv. Require integral 16-byte lines. */
++	return j->width >= 16 && j->width <= 2048 && !(j->width & 1) &&
++	       j->height >= 16 && j->height <= 2048 && !(j->height & 1) &&
++	       j->out_w >= 16 && j->out_w <= 360 && !(j->out_w & 3) &&
++	       j->out_h >= 16 && j->out_h <= 640 &&
++	       j->width <= 16 * j->out_w && j->height <= 16 * j->out_h &&
++	       j->out_w <= 16 * j->width && j->out_h <= 16 * j->height &&
++	       j->pitch_y >= j->width && j->pitch_uv >= j->width &&
++	       j->pitch_y <= 4096 && j->pitch_uv <= 4096 &&
++	       !((j->pitch_y | j->pitch_uv | j->y | j->uv) & (j->tiled ? 31 : 3));
++}
++
++static inline bool LaowuBarsValid(const u32 *pixels)
++{
++	u32 red = pixels[8 * 32 + 8], blue = pixels[8 * 32 + 24];
++	u32 white = pixels[24 * 32 + 8], black = pixels[24 * 32 + 24];
++
++	/* Tolerate coefficient rounding, but not RGB swaps or wrong stride. */
++	return (red & 0xffe0e0e0) == 0xffe00000 &&
++	       (blue & 0xffe0e0e0) == 0xff0000e0 &&
++	       (white & 0xffe0e0e0) == 0xffe0e0e0 &&
++	       (black & 0xffe0e0e0) == 0xff000000;
++}
++
++static inline void LaowuVideoRow(u16 *dst, const u32 *src, unsigned int n,
++				  unsigned int opacity)
++{
++	unsigned int i;
++
++	for (i = 0; i < n; i++) {
++		u32 rgb = src[i];
++		u16 color = ((rgb >> 8) & 0xf800) | ((rgb >> 5) & 0x7e0) |
++			    ((rgb >> 3) & 31);
++
++		dst[i] = opacity == 255 ? color : LaowuMix(dst[i], color, opacity);
++	}
++}
++#endif
+--- a/drivers/gpu/drm/sun4i/suniv_scaler.c
++++ b/drivers/gpu/drm/sun4i/suniv_scaler.c
+@@ -0,0 +1,320 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Single-shot suniv DEFE -> DRAM. DEBE stays connected to TCON1. */
++#include <linux/dma-mapping.h>
++#include <linux/ktime.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
++#include <drm/drm_crtc.h>
++#include <drm/drm_device.h>
++#include <drm/drm_fb_cma_helper.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_cma_helper.h>
++#include "sun4i_backend.h"
++#include "sun4i_crtc.h"
++#include "sun4i_frontend.h"
++#include "sun4i_tcon.h"
++#include "suniv_dual.h"
++#include "suniv_scaler.h"
++
++#ifdef LAOWU_DUAL
++#define FE_WB_ADDR		0x050
++#define FE_INT_STATUS		0x064
++#define FE_WB_IRQ		BIT(7)
++#define FE_DRAM_BUSY		BIT(4)
++#define FE_WB_BUSY		BIT(1)
++#define FE_OUT_DRAM_ONLY	BIT(11)
++#define FE_WB_EN		BIT(2)
++#define FE_OUTPUT_BYTES		(360 * 640 * 4)
++#define FE_TEST_OFFSET		(FE_OUTPUT_BYTES + 64)
++#define FE_BYTES		PAGE_ALIGN(FE_TEST_OFFSET + 64 * 64 * 3 / 2)
++#define FE_GUARD		0xa517da69
++
++struct LaowuScaler {
++	struct device *dma_dev;
++	struct sun4i_frontend *fe;
++	struct mutex lock;
++	dma_addr_t dma;
++	u32 *pixels;
++	bool powered, ready, pinned;
++	int error;
++	u32 status, irq, tests, frames, skipped, faults;
++	u32 last_us, compose_us, peak_us;
++	ktime_t begin;
++};
++
++static bool LaowuFeComplete(u32 status, const u32 *pixels, unsigned int count)
++{
++	if (status & (FE_DRAM_BUSY | FE_WB_BUSY))
++		return false;
++	/* 5.2.5.18: packed ARGB fills the alpha byte with 0xff. Never
++	 * accept idle before the engine has actually touched both ends.
++	 */
++	dma_rmb();
++	return (READ_ONCE(pixels[0]) >> 24) == 255 &&
++	       (READ_ONCE(pixels[count - 1]) >> 24) == 255;
++}
++
++static int LaowuFeRun(struct LaowuScaler *sc, const struct LaowuJob *job)
++{
++	struct regmap *regs = sc->fe->regs;
++	unsigned int n = job->out_w * job->out_h;
++	u32 *pixels = sc->pixels;
++	u32 ctrl = FE_OUT_DRAM_ONLY | FE_WB_EN |
++		   SUN4I_FRONTEND_FRM_CTRL_REG_RDY |
++		   SUN4I_FRONTEND_FRM_CTRL_COEF_RDY |
++		   SUN4I_FRONTEND_FRM_CTRL_FRM_START;
++	int ret;
++
++	if (!LaowuJobFits(job))
++		return -EINVAL;
++	WRITE_ONCE(pixels[0], 0);
++	WRITE_ONCE(pixels[n - 1], 0);
++	WRITE_ONCE(pixels[n], FE_GUARD);
++	dma_wmb();
++	/* FRM_START=0 resets the datapath. No connection to the image port. */
++	regmap_write(regs, SUN4I_FRONTEND_FRM_CTRL_REG, FE_OUT_DRAM_ONLY);
++	regmap_write(regs, FE_INT_STATUS, FE_WB_IRQ);
++	ret = LaowuFeProgram(sc->fe, job);
++	if (ret)
++		return ret;
++	regmap_write(regs, FE_WB_ADDR, sc->dma);
++	/* Release coefficient RAM (bit 23) and latch all settings together. */
++	regmap_write(regs, SUN4I_FRONTEND_FRM_CTRL_REG, ctrl);
++	ret = regmap_read_poll_timeout(regs, SUN4I_FRONTEND_STATUS_REG, sc->status,
++				       LaowuFeComplete(sc->status, pixels, n), 80, 30000);
++	regmap_read(regs, FE_INT_STATUS, &sc->irq);
++	regmap_write(regs, SUN4I_FRONTEND_FRM_CTRL_REG, FE_OUT_DRAM_ONLY);
++	regmap_write(regs, FE_INT_STATUS, FE_WB_IRQ);
++	if (ret)
++		return ret;
++	dma_rmb();
++	return READ_ONCE(pixels[n]) == FE_GUARD ? 0 : -EOVERFLOW;
++}
++
++/* A 64x64 MB32 image shrunk to 32x32. Each luma tile is one quadrant.
++ * The first UV tile contains red above neutral, the second blue above neutral.
++ */
++static int LaowuFeTest(struct LaowuScaler *sc)
++{
++	u8 *src = (u8 *)sc->pixels + FE_TEST_OFFSET;
++	struct LaowuJob j = {
++		.y = sc->dma + FE_TEST_OFFSET, .uv = sc->dma + FE_TEST_OFFSET + 4096,
++		.pitch_y = 64, .pitch_uv = 64, .width = 64, .height = 64,
++		.out_w = 32, .out_h = 32, .tiled = true,
++	};
++	int i, ret;
++
++	memset(src, 81, 1024);
++	memset(src + 1024, 41, 1024);
++	memset(src + 2048, 235, 1024);
++	memset(src + 3072, 16, 1024);
++	memset(src + 4096, 128, 2048);
++	for (i = 0; i < 512; i += 2) {
++		src[4096 + i] = 90;
++		src[4097 + i] = 240;
++		src[5120 + i] = 240;
++		src[5121 + i] = 110;
++	}
++	sc->tests++;
++	ret = LaowuFeRun(sc, &j);
++	if (ret)
++		return ret;
++	return LaowuBarsValid(sc->pixels) ? 0 : -EILSEQ;
++}
++
++static void LaowuFeStop(struct LaowuScaler *sc)
++{
++	sc->ready = false;
++	if (sc->powered) {
++		struct regmap *regs = sc->fe->regs;
++		u32 val;
++
++		regmap_write(regs, SUN4I_FRONTEND_FRM_CTRL_REG, FE_OUT_DRAM_ONLY);
++		if (regmap_read_poll_timeout(regs, SUN4I_FRONTEND_STATUS_REG, val,
++					     !(val & (FE_DRAM_BUSY | FE_WB_BUSY)), 50, 2000) &&
++		    reset_control_assert(sc->fe->reset)) {
++			/* Never recycle a possibly live write destination. */
++			sc->pinned = true;
++			dev_err(sc->fe->dev, "DEFE did not stop, retaining writeback memory\n");
++		}
++		pm_runtime_put_sync_suspend(sc->fe->dev);
++		sc->powered = false;
++	}
++	if (sc->pixels && !sc->pinned) {
++		dma_free_wc(sc->dma_dev, FE_BYTES, sc->pixels, sc->dma);
++		sc->pixels = NULL;
++	}
++}
++
++static void LaowuFeFail(struct LaowuScaler *sc, int ret)
++{
++	sc->faults++;
++	sc->error = ret;
++	dev_warn(sc->dma_dev,
++		 "DEFE writeback disabled (%d, status=%08x irq=%08x), using software\n",
++		 ret, sc->status, sc->irq);
++	LaowuFeStop(sc);
++}
++
++static int LaowuFeStart(struct LaowuScaler *sc)
++{
++	int ret;
++
++	if (sc->ready)
++		return 0;
++	if (sc->pinned)
++		return -EBUSY;
++	if (IS_ERR_OR_NULL(sc->fe))
++		return -ENODEV;
++	/* Use the DRM master's DE-relative DMA domain for reads and writes. */
++	if (sc->dma_dev->dma_pfn_offset != PHYS_PFN_OFFSET)
++		return -ERANGE;
++	sc->pixels = dma_alloc_wc(sc->dma_dev, FE_BYTES, &sc->dma, GFP_KERNEL);
++	if (!sc->pixels)
++		return -ENOMEM;
++	if ((u64)sc->dma + FE_BYTES > BIT_ULL(29))
++		return -ERANGE;
++	ret = sun4i_frontend_init(sc->fe);
++	if (ret < 0) {
++		pm_runtime_put_noidle(sc->fe->dev);
++		return ret;
++	}
++	sc->powered = true;
++	ret = LaowuFeTest(sc);
++	if (ret)
++		return ret;
++	sc->ready = true;
++	sc->error = 0;
++	dev_info(sc->dma_dev, "DEFE MB32 64x64 -> ARGB 32x32 self-test passed\n");
++	return 0;
++}
++
++static ssize_t LaowuFeShow(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct sun4i_tcon *tcon = dev_get_drvdata(dev);
++	struct LaowuScaler *sc = tcon->scaler;
++	ssize_t len;
++
++	mutex_lock(&sc->lock);
++	len = scnprintf(buf, PAGE_SIZE,
++			"ready=%u tests=%u frames=%u skipped=%u faults=%u error=%d "
++			"status=%08x irq=%08x wb_us=%u compose_us=%u peak_us=%u pinned=%u\n",
++			sc->ready, sc->tests, sc->frames, sc->skipped, sc->faults,
++			sc->error, sc->status, sc->irq, sc->last_us, sc->compose_us,
++			sc->peak_us, sc->pinned);
++	mutex_unlock(&sc->lock);
++	return len;
++}
++
++static ssize_t LaowuFeStore(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct sun4i_tcon *tcon = dev_get_drvdata(dev);
++	struct LaowuScaler *sc = tcon->scaler;
++	bool enable;
++	int ret = kstrtobool(buf, &enable);
++
++	if (ret)
++		return ret;
++	mutex_lock(&sc->lock);
++	if (enable) {
++		ret = LaowuFeStart(sc);
++		if (ret)
++			LaowuFeFail(sc, ret);
++	} else {
++		LaowuFeStop(sc);
++	}
++	mutex_unlock(&sc->lock);
++	return ret ? ret : (ssize_t)count;
++}
++static DEVICE_ATTR(defe_writeback, 0600, LaowuFeShow, LaowuFeStore);
++
++void LaowuFeInit(struct sun4i_tcon *tcon)
++{
++	struct LaowuScaler *sc;
++	int ret;
++
++	sc = devm_kzalloc(tcon->dev, sizeof(*sc), GFP_KERNEL);
++	if (!sc)
++		return;
++	sc->dma_dev = tcon->drm->dev;
++	sc->fe = engine_to_sun4i_backend(tcon->crtc->engine)->frontend;
++	mutex_init(&sc->lock);
++	tcon->scaler = sc;
++	ret = LaowuFeStart(sc);
++	if (ret)
++		LaowuFeFail(sc, ret);
++	if (device_create_file(tcon->dev, &dev_attr_defe_writeback))
++		dev_warn(tcon->dev, "DEFE controls unavailable\n");
++}
++
++void LaowuFeExit(struct sun4i_tcon *tcon)
++{
++	struct LaowuScaler *sc = tcon->scaler;
++
++	if (!sc)
++		return;
++	device_remove_file(tcon->dev, &dev_attr_defe_writeback);
++	mutex_lock(&sc->lock);
++	LaowuFeStop(sc);
++	mutex_unlock(&sc->lock);
++}
++
++void LaowuFeBegin(struct LaowuScaler *sc)
++{
++	if (sc) {
++		mutex_lock(&sc->lock);
++		sc->begin = ktime_get();
++	}
++}
++
++void LaowuFeEnd(struct LaowuScaler *sc)
++{
++	if (sc) {
++		sc->compose_us = ktime_us_delta(ktime_get(), sc->begin);
++		sc->peak_us = max(sc->peak_us, sc->compose_us);
++		mutex_unlock(&sc->lock);
++	}
++}
++
++/* The caller holds the lock through composition of the last output row. */
++const u32 *LaowuFeConvert(struct LaowuScaler *sc, struct drm_plane_state *s)
++{
++	struct drm_framebuffer *fb = s->fb;
++	struct LaowuJob j;
++	ktime_t start;
++	int ret;
++
++	if (!sc || !sc->ready)
++		return NULL;
++	/* The normal DRM address helper cannot express an MB32 crop origin. */
++	if (s->src_x || s->src_y || ((s->src_w | s->src_h) & 0xffff))
++		goto skip;
++	j.width = s->src_w >> 16;
++	j.height = s->src_h >> 16;
++	j.out_w = s->crtc_w;
++	j.out_h = s->crtc_h;
++	j.pitch_y = fb->pitches[0];
++	j.pitch_uv = fb->pitches[1];
++	j.y = drm_fb_cma_get_gem_addr(fb, s, 0);
++	j.uv = drm_fb_cma_get_gem_addr(fb, s, 1);
++	j.tiled = fb->modifier == DRM_FORMAT_MOD_ALLWINNER_TILED;
++	if (!LaowuJobFits(&j) || j.y >= BIT(29) || j.uv >= BIT(29))
++		goto skip;
++	start = ktime_get();
++	ret = LaowuFeRun(sc, &j);
++	sc->last_us = ktime_us_delta(ktime_get(), start);
++	if (ret) {
++		LaowuFeFail(sc, ret);
++		return NULL;
++	}
++	sc->frames++;
++	return sc->pixels;
++skip:
++	sc->skipped++;
++	return NULL;
++}
++#endif
