@@ -134,6 +134,26 @@ rm -rf sdroot
 echo ============ start building SD Card image ============
 python3 gensdimage.py
 
+# Keep the normal SD / DFU defaults. Only replace files in the copy's p1.
+echo "building sd_laowu_dma.img..."
+cp --sparse=always sd_image.img sd_laowu_dma.img.tmp
+test_boot="sd_laowu_dma.img.tmp@@1048576"
+sed 's/^screen=.*/screen=laowu_dma/' env.txt > env-laowu-dma.txt
+grep -qx 'screen=laowu_dma' env-laowu-dma.txt
+"${HOST_DIR}/bin/mcopy" -o -i "$test_boot" env-laowu-dma.txt ::env.txt
+cat > README-laowu-dma.txt << 'EOF'
+Laowu ST7701 RGB565 DDMA test / Laowu 屏专用 DMA 实验镜像
+
+Check device_rev in env.txt before boot. Default board revision is 0.6.
+screen=laowu_dma selects color bars and /dev/fb0. No DE splash or DRM apps.
+Run lcd-ddma status from the serial console to inspect the scanout.
+Set screen=laowu and reboot to restore the regular DE and DRM interface.
+
+请先核对 env.txt 的板号，默认 0.6。实验模式下启动后应显示彩条。
+串口运行 lcd-ddma status 检查取数。改回 screen=laowu 后重启恢复原界面。
+EOF
+"${HOST_DIR}/bin/mcopy" -o -i "$test_boot" README-laowu-dma.txt ::README.txt
+mv -f sd_laowu_dma.img.tmp sd_laowu_dma.img
 
 rm ubinize-rootfs.cfg
 rm -f rootfs_ubifs.img
