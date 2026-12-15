@@ -1,0 +1,23 @@
+--- a/drivers/dma/sun4i-dma.c
++++ b/drivers/dma/sun4i-dma.c
+@@ -822,7 +822,7 @@
+ 		    !IS_ALIGNED(buf | len, 4) ||
+ 		    sconfig->src_addr_width != DMA_SLAVE_BUSWIDTH_4_BYTES ||
+ 		    sconfig->dst_addr_width != DMA_SLAVE_BUSWIDTH_4_BYTES ||
+-		    sconfig->src_maxburst != 1 || sconfig->dst_maxburst != 1 ||
++		    sconfig->src_maxburst != 4 || sconfig->dst_maxburst != 1 ||
+ 		    !IS_ALIGNED(sconfig->dst_addr, 4))
+ 			return NULL;
+ 
+--- a/drivers/staging/shirogane/tcon-ddma.c
++++ b/drivers/staging/shirogane/tcon-ddma.c
+@@ -143,7 +143,8 @@
+ 		.direction = DMA_MEM_TO_DEV,
+ 		/* One 32-bit FIFO word carries two consecutive RGB565 pixels. */
+ 		.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES,
+-		.src_maxburst = 1,
++		/* At 24 MHz single SDRAM reads can starve the LCD FIFO. */
++		.src_maxburst = 4,
+ 		.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES,
+ 		.dst_maxburst = 1,
+ 		.dst_addr = port,

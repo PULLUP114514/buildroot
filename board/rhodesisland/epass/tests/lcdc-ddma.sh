@@ -8,6 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cat > "$work/test.c" <<'C'
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 typedef uint32_t u32;
@@ -25,7 +26,7 @@ struct dma_slave_config {
 	unsigned int dst_addr_width, dst_maxburst, dst_addr;
 };
 C
-sed -n '/^#define SUN.*DMA.*\(CFG_\|PTY_CFG\|AUTO_GATE\|DRQ_TYPE_\|ADDR_MODE_\)/p; /^static void SunivLcdClock(/,/^}/p' "$dma" >> "$work/test.c"
+sed -n '/^#define SUN.*DMA.*\(CFG_\|PTY_CFG\|AUTO_GATE\|DRQ_TYPE_\|ADDR_MODE_\)/p; /^static int convert_burst_f1c100s(/,/^}/p; /^static void SunivLcdClock(/,/^}/p' "$dma" >> "$work/test.c"
 cat >> "$work/test.c" <<'C'
 int main(void)
 {
@@ -36,16 +37,18 @@ int main(void)
 C
 sed -n '/struct dma_slave_config cfg = {/,/^	};/p' "$lcd" >> "$work/test.c"
 cat >> "$work/test.c" <<'C'
-	assert(cfg.src_maxburst == 1 && cfg.dst_maxburst == 1);
+	assert(cfg.src_maxburst == 4 && cfg.dst_maxburst == 1);
 	assert(cfg.src_addr_width == 4 && cfg.dst_addr_width == 4);
 	u32 cr = SUN4I_DMA_CFG_LOADING | SUN4I_DDMA_CFG_CONT_MODE |
 		SUN4I_DDMA_CFG_BYTE_COUNT_MODE_REMAIN |
+		SUN4I_DMA_CFG_SRC_BURST_LENGTH(convert_burst_f1c100s(cfg.src_maxburst)) |
+		SUN4I_DMA_CFG_DST_BURST_LENGTH(convert_burst_f1c100s(cfg.dst_maxburst)) |
 		SUNIV_DMA_CFG_DST_DATA_WIDTH(cfg.dst_addr_width / 2) |
 		SUNIV_DMA_CFG_SRC_DATA_WIDTH(cfg.src_addr_width / 2) |
 		SUN4I_DMA_CFG_DST_ADDR_MODE(SUN4I_DDMA_ADDR_MODE_IO) |
 		SUN4I_DMA_CFG_DST_DRQ_TYPE(SUNIV_DDMA_DRQ_TYPE_LCDC) |
 		SUN4I_DMA_CFG_SRC_DRQ_TYPE(SUNIV_DDMA_DRQ_TYPE_SDRAM);
-	assert(cr == 0xa2228201);
+	assert(cr == 0xa2228281);
 	SunivLcdClock(&dev, &a, true);
 	SunivLcdClock(&dev, &a, true);
 	assert(regs[2] == 0x10190 && dev.lcd_users == 1);
@@ -64,4 +67,4 @@ cat >> "$work/test.c" <<'C'
 C
 cc -Wall -Werror -O2 "$work/test.c" -o "$work/test"
 "$work/test"
-echo 'LCDC DDMA 32-bit single transfers, CFG and gate lifetime OK'
+echo 'LCDC DDMA 32-bit burst 4/1, CFG and gate lifetime OK'

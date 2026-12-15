@@ -23,7 +23,7 @@ TCON 模块时钟设为 288 MHz，除以 12 输出 24 MHz。按 528×669 总时�
 固定 I/O 目的地址暂用 TCON 基址加 0x64，即 0x01c0c064。
 [全志 F1C200s 用户手册 v1.2](https://mangopi.org/_media/allwinner_f1c200s_user_manual_v1_2.pdf#page=186)
 第 5.1.5.15 节明确了 DMA 565 数据源。第 5.1.5.23 节只把 0x64 定义为 CPU 模式写端口。
-专用 DMA 是否忽略目的地址仍需实机验证。[0041](suniv-lcdc-ddma.md) 将 FIFO 两端改为 32 位单次传输。
+专用 DMA 是否忽略目的地址仍需实机验证。[0041](suniv-lcdc-ddma.md) 将 FIFO 两端改为 32 位。0045 经 HSD 实测后改为内存端四字突发、LCD 端单次传输。
 本驱动没有把接口切到 8080 模式。
 
 ## 核验
