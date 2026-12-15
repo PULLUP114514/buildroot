@@ -11,10 +11,15 @@ case "${1:-status}" in
         if "$0" dual; then
             status=/sys/class/graphics/fb0/scanout
             cat /proc/fb
+            if [ -e "$tcon/srgn,swap-b-r" ]; then
+                echo "TCON0 device tree: red/blue swap enabled"
+            else
+                echo "TCON0 device tree: red/blue swap disabled"
+            fi
         elif "$0" active; then
             status=/sys/class/graphics/fb0/device/scanout
         else
-            echo "laowu_dma or laowu_dual required" >&2
+            echo "Select hsd_dual, laowu_dual or laowu_dma in the boot environment" >&2
             exit 1
         fi
         if [ ! -r "$status" ]; then
