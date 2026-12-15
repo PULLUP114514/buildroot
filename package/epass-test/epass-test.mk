@@ -17,6 +17,8 @@ define EPASS_TEST_BUILD_CMDS
 		$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) \
 			-I$(STAGING_DIR)/usr/include/libdrm \
 			$(@D)/$(tool).c -ldrm -o $(@D)/$(tool)$(sep))
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) \
+		$(@D)/tv-basic/*.c -o $(@D)/tv-basic/tv-basic
 	# sdwatch 在死 rootfs 环境(tmpfs)运行,必须静态链接且不依赖 libdrm
 	$(TARGET_CC) $(TARGET_CFLAGS) -static \
 		$(@D)/sdwatch.c -o $(@D)/sdwatch
@@ -26,6 +28,7 @@ define EPASS_TEST_INSTALL_TARGET_CMDS
 	$(foreach tool,$(EPASS_TEST_TOOLS), \
 		$(INSTALL) -D -m 0755 $(@D)/$(tool) \
 			$(TARGET_DIR)/usr/bin/$(tool)$(sep))
+	$(INSTALL) -D -m 0755 $(@D)/tv-basic/tv-basic $(TARGET_DIR)/usr/bin/tv-basic
 	$(INSTALL) -D -m 0755 $(@D)/sdwatch $(TARGET_DIR)/usr/sbin/sdwatch
 endef
 
