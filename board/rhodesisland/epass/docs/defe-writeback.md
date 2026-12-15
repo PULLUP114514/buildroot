@@ -47,3 +47,17 @@ HSD 0.6 启动时出现过 `DEFE writeback disabled (-84, status=00000021 irq=00
 [全志用户手册第 196 页](https://www.thirtythreeforty.net/posts/trying-the-f1c200s/Allwinner_F1C200s_User_Manual_V1.1.pdf#page=196) 明确横纵都是四抽头，系数寄存器见[第 210–211 页](https://www.thirtythreeforty.net/posts/trying-the-f1c200s/Allwinner_F1C200s_User_Manual_V1.1.pdf#page=210)。原来水平滤波沿用 A 系列的八抽头表，拆成两组各 32 个字。回写路径现在按亮度和色度各自的水平、垂直比例选取四抽头系数，每组写 32 个字。先确认 CPU 拿到系数 RAM，写完后清访问位并等待硬件接管，再启动回写。普通单屏 DRM 的原始系数流程保持不变。
 
 颜色校验标准保持不变。若再报 -84，串口会先打印 `DEFE bars R=... B=... W=... K=...`，用于判断颜色顺序、亮度和地址是否异常。运行 `board/rhodesisland/epass/tests/defe-coefficients.sh` 检查自检使用的四组地址、每相位系数和及两种超时，再运行 `board/rhodesisland/epass/tests/defe-writeback.sh` 检查启动位和软件回退。两项都是离线检查。
+
+## HSD 单屏的合成耗时和视频读回（0047）
+
+旧版 0.6 板播放 loop_1.mp4 时，app_360 打开了 Cedrus 的 /dev/video0 和 /dev/media0，约 2.2 秒内 video-codec 中断增加 60 次。同时 DEFE 回写自检失败，frames 为 0，CPU 逐像素读取 NV12、转色并叠加菜单，compose_us 约 266000。这两个计数对应不同处理阶段，VE 中断数不能直接当作屏幕显示帧数。
+
+单屏使用 [LCD 专用模式](lcd-only.md)。DEFE 回写的是 32 位颜色，LCD 需要 RGB565。对不透明视频每次复制最多 32 个像素到 CPU 缓存再转色，剩余像素和带透明度的图层仍走原逐点计算。读回范围限制在裁剪后的区间。
+
+在 /sys/class/graphics/fb0/device/defe_writeback 中观察下列字段。
+
+- commits 记录结束的合成次数，包含无视频的提交。可将两次读数的差除以实际间隔估算合成吞吐量。
+- video_us 是最近一帧成功执行 DEFE 的时间。该次没有使用 DEFE 时为 0，wb_us 保留最近一次尝试的数据。
+- compose_us 包含视频回写、其他图层、写入 LCD 缓冲和调度等待。减去 video_us 只能估算回写以外的总耗时，不能单独代表菜单耗时。
+
+测试脚本 defe-writeback.sh 会在主机及可用的 qemu-arm 上逐一比对宽度 0 到 360 的颜色和两端保护值。

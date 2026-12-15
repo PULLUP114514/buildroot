@@ -139,11 +139,23 @@ int main(void)
 	fault=GOOD;
 	assert(!LaowuFeConvert(&sc,&s) && sc.frames==1);
 	u16 row[3] = {0,0,0x1234};
-	u32 colors[2] = {0xffff0000, 0xff0000ff};
+	u32 colors[362] = {0xffff0000, 0xff0000ff};
 	LaowuVideoRow(row,colors,2,255);
 	assert(row[0]==0xf800 && row[1]==31 && row[2]==0x1234);
 	LaowuVideoRow(row,colors+1,1,128);
 	assert(row[0]==0x780f);
+	u16 pixels[362];
+	for (int i=0;i<362;i++)
+		colors[i]=i*0x103f2a1U;
+	for (int n=0;n<=360;n++) {
+		memset(pixels,0x5a,sizeof(pixels));
+		LaowuVideoRow(pixels+1,colors+1,n,255);
+		assert(pixels[0]==0x5a5a && pixels[n+1]==0x5a5a);
+		for (int x=1;x<=n;x++) {
+			u32 c=colors[x];
+			assert(pixels[x]==(((c>>19)&31)<<11 | ((c>>10)&63)<<5 | ((c>>3)&31)));
+		}
+	}
 	return 0;
 }
 C

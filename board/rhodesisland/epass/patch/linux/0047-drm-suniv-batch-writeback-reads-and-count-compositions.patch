@@ -1,0 +1,78 @@
+--- a/drivers/gpu/drm/sun4i/suniv_scaler.h
++++ b/drivers/gpu/drm/sun4i/suniv_scaler.h
+@@ -41,6 +41,26 @@
+ {
+ 	unsigned int i;
+ 
++	/* WC memory is slow for individual ARM926 loads. Fetch complete
++	 * groups through memcpy (burst loads), including clipped scanlines
++	 * only up to their right edge. Skip blending for opaque video.
++	 */
++	if (opacity == 255) {
++		while (n >= 32) {
++			u32 block[32];
++
++			memcpy(block, src, sizeof(block));
++			for (i = 0; i < 32; i++) {
++				u32 rgb = block[i];
++
++				dst[i] = ((rgb >> 8) & 0xf800) |
++					 ((rgb >> 5) & 0x7e0) | ((rgb >> 3) & 31);
++			}
++			src += 32;
++			dst += 32;
++			n -= 32;
++		}
++	}
+ 	for (i = 0; i < n; i++) {
+ 		u32 rgb = src[i];
+ 		u16 color = ((rgb >> 8) & 0xf800) | ((rgb >> 5) & 0x7e0) |
+--- a/drivers/gpu/drm/sun4i/suniv_scaler.c
++++ b/drivers/gpu/drm/sun4i/suniv_scaler.c
+@@ -40,7 +40,7 @@
+ 	bool powered, ready, pinned;
+ 	int error;
+ 	u32 status, irq, tests, frames, skipped, faults;
+-	u32 last_us, compose_us, peak_us;
++	u32 last_us, compose_us, peak_us, commits, video_us;
+ 	ktime_t begin;
+ };
+ 
+@@ -205,10 +205,12 @@
+ 	mutex_lock(&sc->lock);
+ 	len = scnprintf(buf, PAGE_SIZE,
+ 			"ready=%u tests=%u frames=%u skipped=%u faults=%u error=%d "
+-			"status=%08x irq=%08x wb_us=%u compose_us=%u peak_us=%u pinned=%u\n",
++			"status=%08x irq=%08x wb_us=%u compose_us=%u peak_us=%u pinned=%u "
++			"commits=%u video_us=%u\n",
+ 			sc->ready, sc->tests, sc->frames, sc->skipped, sc->faults,
+ 			sc->error, sc->status, sc->irq, sc->last_us, sc->compose_us,
+-			sc->peak_us, sc->pinned);
++			sc->peak_us, sc->pinned,
++			sc->commits, sc->video_us);
+ 	mutex_unlock(&sc->lock);
+ 	return len;
+ }
+@@ -272,12 +274,14 @@
+ 	if (sc) {
+ 		mutex_lock(&sc->lock);
+ 		sc->begin = ktime_get();
++		sc->video_us = 0;
+ 	}
+ }
+ 
+ void LaowuFeEnd(struct LaowuScaler *sc)
+ {
+ 	if (sc) {
++		sc->commits++;
+ 		sc->compose_us = ktime_us_delta(ktime_get(), sc->begin);
+ 		sc->peak_us = max(sc->peak_us, sc->compose_us);
+ 		mutex_unlock(&sc->lock);
+@@ -315,6 +319,7 @@
+ 		LaowuFeFail(sc, ret);
+ 		return NULL;
+ 	}
++	sc->video_us = sc->last_us;
+ 	sc->frames++;
+ 	return sc->pixels;
+ skip:
