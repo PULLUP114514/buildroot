@@ -1,0 +1,136 @@
+--- a/drivers/dma/sun4i-dma.c
++++ b/drivers/dma/sun4i-dma.c
+@@ -76,6 +76,7 @@
+ #define SUN4I_DDMA_DRQ_TYPE_LIMIT		(0x1F + 1)
+ 
+ #define SUNIV_DDMA_DRQ_TYPE_SDRAM		0x1
++#define SUNIV_DDMA_DRQ_TYPE_LCDC		0x2
+ #define SUNIV_DDMA_DRQ_TYPE_LIMIT		(0x9 + 1)
+ 
+ /** Dedicated DMA register layout **/
+@@ -169,6 +170,7 @@
+ 
+ 	u8 max_burst;
+ 	bool has_reset;
++	bool lcdc_continuous;
+ };
+ 
+ struct sun4i_dma_pchan {
+@@ -205,6 +207,7 @@
+ 	struct list_head		demands;
+ 	struct list_head		completed_demands;
+ 	int				is_cyclic;
++	bool				auto_reload;
+ };
+ 
+ struct sun4i_dma_dev {
+@@ -368,6 +371,10 @@
+ 	int pchan_number = pchan - priv->pchans;
+ 	unsigned long flags;
+ 
++	/* DDMA IRQ pairs always start at bit 16, even with only four NDMA. */
++	if (pchan->is_dedicated)
++		pchan_number += 8 - priv->cfg->ndma_nr_max_channels;
++
+ 	spin_lock_irqsave(&priv->lock, flags);
+ 
+ 	reg = readl_relaxed(priv->base + SUN4I_DMA_IRQ_ENABLE_REG);
+@@ -452,7 +459,10 @@
+ 	if (promise) {
+ 		vchan->contract = contract;
+ 		vchan->pchan = pchan;
+-		set_pchan_interrupt(priv, pchan, contract->is_cyclic, 1);
++		if (contract->auto_reload)
++			set_pchan_interrupt(priv, pchan, 0, 0);
++		else
++			set_pchan_interrupt(priv, pchan, contract->is_cyclic, 1);
+ 		configure_pchan(pchan, promise);
+ 	}
+ 
+@@ -762,15 +772,39 @@
+ 	}
+ 
+ 	if (vchan->is_dedicated) {
+-		/*
+-		 * As we are using this just for audio data, we need to use
+-		 * normal DMA. There is nothing stopping us from supporting
+-		 * dedicated DMA here as well, so if a client comes up and
+-		 * requires it, it will be simple to implement it.
++		/* One tightly packed LCD frame, repeated entirely in hardware.
++		 * The consumer must not request callbacks or multiple periods.
+ 		 */
+-		dev_err(chan2dev(chan),
+-			"Cyclic transfers are only supported on Normal DMA\n");
+-		return NULL;
++		if (!priv->cfg->lcdc_continuous ||
++		    vchan->endpoint != SUNIV_DDMA_DRQ_TYPE_LCDC ||
++		    dir != DMA_MEM_TO_DEV || (flags & DMA_PREP_INTERRUPT) ||
++		    !len || len != period_len || len > 0x1000000 ||
++		    !IS_ALIGNED(buf | len, 4) ||
++		    sconfig->src_addr_width != DMA_SLAVE_BUSWIDTH_4_BYTES ||
++		    sconfig->dst_addr_width != DMA_SLAVE_BUSWIDTH_2_BYTES ||
++		    !IS_ALIGNED(sconfig->dst_addr, 2))
++			return NULL;
++
++		contract = generate_dma_contract();
++		if (!contract)
++			return NULL;
++		promise = generate_ddma_promise(chan, buf, sconfig->dst_addr,
++						len, sconfig);
++		if (!promise) {
++			kfree(contract);
++			return NULL;
++		}
++
++		promise->cfg |= SUN4I_DDMA_CFG_CONT_MODE |
++			SUN4I_DMA_CFG_SRC_DRQ_TYPE(priv->cfg->ddma_drq_sdram) |
++			SUN4I_DMA_CFG_DST_DRQ_TYPE(vchan->endpoint) |
++			SUN4I_DMA_CFG_DST_ADDR_MODE(SUN4I_DDMA_ADDR_MODE_IO);
++		/* One transfer per block, minimum wait on both ports. */
++		promise->para = 0;
++		contract->is_cyclic = 1;
++		contract->auto_reload = true;
++		list_add_tail(&promise->list, &contract->demands);
++		return vchan_tx_prep(&vchan->vc, &contract->vd, flags);
+ 	}
+ 
+ 	contract = generate_dma_contract();
+@@ -1097,6 +1131,7 @@
+ 	struct sun4i_dma_promise *promise;
+ 	unsigned long pendirq, irqs, disableirqs;
+ 	int bit, i, free_room, allow_mitigation = 1;
++	unsigned long enabled;
+ 
+ 	pendirq = readl_relaxed(priv->base + SUN4I_DMA_IRQ_PENDING_STATUS_REG);
+ 
+@@ -1105,8 +1140,20 @@
+ 	disableirqs = 0;
+ 	free_room = 0;
+ 
+-	for_each_set_bit(bit, &pendirq, 32) {
+-		pchan = &pchans[bit >> 1];
++	/* Masked LCD events can still be pending during e.g. audio IRQs.
++	 * Acknowledge them below, but never reprogram a running HW loop.
++	 */
++	enabled = pendirq & readl_relaxed(priv->base + SUN4I_DMA_IRQ_ENABLE_REG);
++	for_each_set_bit(bit, &enabled, 32) {
++		unsigned int index = bit >> 1;
++
++		if (index >= 8)
++			index = index - 8 + priv->cfg->ndma_nr_max_channels;
++		else if (index >= priv->cfg->ndma_nr_max_channels)
++			continue;
++		if (index >= priv->cfg->dma_nr_max_channels)
++			continue;
++		pchan = &pchans[index];
+ 		vchan = pchan->vchan;
+ 		if (!vchan) /* a terminated channel may still interrupt */
+ 			continue;
+@@ -1414,6 +1461,7 @@
+ 
+ 	.max_burst		= SUNIV_MAX_BURST,
+ 	.has_reset		= true,
++	.lcdc_continuous	= true,
+ };
+ 
+ static const struct of_device_id sun4i_dma_match[] = {
