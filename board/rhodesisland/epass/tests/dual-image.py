@@ -20,7 +20,9 @@ with normal.open("rb") as sd:
     spl = (images / "u-boot-sunxi-with-spl.bin").read_bytes()
     assert sd.read(len(spl)) == spl
 linux = Path("output/build/linux-5.4.99")
-assert b"sun4i_tcon.writeback\0" in (linux / "vmlinux").read_bytes()
+vmlinux = (linux / "vmlinux").read_bytes()
+for param in ("writeback", "lcd_only", "lcd_fallback"):
+    assert f"sun4i_tcon.{param}\0".encode() in vmlinux, param
 assert (linux / "arch/arm/boot/zImage").read_bytes() == (images / "zImage").read_bytes()
 kernel = (images / "kernel.itb").read_bytes()
 assert (images / "zImage").read_bytes() in kernel
@@ -41,6 +43,7 @@ with TemporaryDirectory() as tmp:
         dual = f"device_rev=0.6\nscreen={panel}_dual\n".encode()
         profiles[panel, "dual"] = dual
         profiles[panel, "wb"] = dual + b"extracmd=sun4i_tcon.writeback=1\n"
+        profiles[panel, "lcd"] = dual + b"extracmd=sun4i_tcon.lcd_only=1\n"
     for (panel, variant), expected_env in profiles.items():
         image = images / f"sd_{panel}_{variant}.img"
         assert normal.stat().st_size == image.stat().st_size
@@ -60,6 +63,8 @@ with TemporaryDirectory() as tmp:
                 assert data == expected_env, (panel, variant, data)
             if name.startswith("README-"):
                 assert f"screen={panel}".encode() in data
+                if variant == "lcd":
+                    assert b"sun4i_tcon.lcd_only=1" in data
         print(image, "OK")
 
 for name in ("etc/init.d/S01app", "etc/init.d/S16tvbasic", "usr/sbin/lcd-ddma",
@@ -67,4 +72,6 @@ for name in ("etc/init.d/S01app", "etc/init.d/S16tvbasic", "usr/sbin/lcd-ddma",
              "root/app_360", "usr/bin/tv-basic"):
     data = check_output(["unsquashfs", "-cat", images / "rootfs.squashfs", name])
     assert data == (Path("output/target") / name).read_bytes(), name
+    if name == "usr/sbin/lcd-ddma":
+        assert data == (Path(__file__).resolve().parents[1] / "rootfs" / name).read_bytes()
 print("LCD and TV startup scripts and executables match the target")

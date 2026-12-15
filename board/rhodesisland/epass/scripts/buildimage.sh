@@ -143,15 +143,16 @@ BuildPanelImage() {
     cp --sparse=always sd_image.img "${target}.tmp"
     test_boot="${target}.tmp@@1048576"
     config="env-${panel}-${variant}.txt"
-    screen="${panel}_${variant}"
-    if [ "$variant" = wb ]; then
-        screen="${panel}_dual"
+    screen="${panel}_dual"
+    if [ "$variant" = dma ]; then
+        screen="${panel}_dma"
     fi
     sed "s/^screen=.*/screen=${screen}/" env.txt > "$config"
     grep -Fqx "screen=${screen}" "$config"
-    if [ "$variant" = wb ]; then
-        echo 'extracmd=sun4i_tcon.writeback=1' >> "$config"
-    fi
+    case "$variant" in
+        wb) echo 'extracmd=sun4i_tcon.writeback=1' >> "$config" ;;
+        lcd) echo 'extracmd=sun4i_tcon.lcd_only=1' >> "$config" ;;
+    esac
     "${HOST_DIR}/bin/mcopy" -o -i "$test_boot" "$config" ::env.txt
     "${HOST_DIR}/bin/mcopy" -o -i "$test_boot" "README-${panel}-${variant}.txt" ::README.txt
     mv -f "${target}.tmp" "$target"
@@ -170,7 +171,7 @@ Set screen=laowu and reboot to restore the regular DE and DRM interface.
 EOF
 BuildPanelImage laowu dma
 
-BuildDualImages() {
+BuildDrmImages() {
     panel="$1"
     label="$2"
     cat > "README-${panel}-dual.txt" << EOF
@@ -196,11 +197,23 @@ Remove sun4i_tcon.writeback=1 from extracmd and reboot for software dual mode.
 请核对板号，默认 0.6。保留 screen=${panel}_dual，请勿叠加 ext=cvbs。
 LCD 保留原应用，TV 显示 BASIC。删除回写参数并重启可恢复软件双屏模式。
 EOF
+    cat > "README-${panel}-lcd.txt" << EOF
+${label} LCD only / LCD 单屏 DDMA 实验镜像
+
+Check device_rev in env.txt before boot. Default is 0.6. Do not add ext=cvbs.
+Keep screen=${panel}_dual and extracmd=sun4i_tcon.lcd_only=1 for LCD DDMA.
+The regular DRM application runs with automatic DEFE writeback. TV OUT is off.
+Run lcd-ddma status from the serial console to check scanout and DEFE counters.
+
+请核对板号，默认 0.6。保留单屏参数，无需另加回写参数。
+LCD 运行原应用，电视关闭。要恢复原硬件合成，改为 screen=${panel} 并删除单屏参数。
+EOF
     BuildPanelImage "$panel" dual
     BuildPanelImage "$panel" wb
+    BuildPanelImage "$panel" lcd
 }
-BuildDualImages laowu Laowu
-BuildDualImages hsd "HSD ST7701"
+BuildDrmImages laowu Laowu
+BuildDrmImages hsd "HSD ST7701"
 
 rm ubinize-rootfs.cfg
 rm -f rootfs_ubifs.img
