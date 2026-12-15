@@ -1,0 +1,316 @@
+--- a/drivers/gpu/drm/sun4i/Makefile
++++ b/drivers/gpu/drm/sun4i/Makefile
+@@ -39,4 +39,4 @@
+ obj-$(CONFIG_DRM_SUN8I_DW_HDMI)	+= sun8i-drm-hdmi.o
+ obj-$(CONFIG_DRM_SUN8I_MIXER)	+= sun8i-mixer.o
+ obj-$(CONFIG_DRM_SUN8I_TCON_TOP) += sun8i_tcon_top.o
+-sun4i-tcon-$(CONFIG_SHIROGANE_TCON_DDMA) += suniv_compose.o
++sun4i-tcon-$(CONFIG_SHIROGANE_TCON_DDMA) += suniv_compose.o suniv_capture.o
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -1126,6 +1126,10 @@
+ }
+ 
+ #ifdef LAOWU_DUAL
++static bool LaowuWriteback;
++module_param_named(writeback, LaowuWriteback, bool, 0444);
++MODULE_PARM_DESC(writeback, "Enable experimental Laowu dual display writeback");
++
+ static int LaowuDualStart(struct sun4i_tcon *tcon, struct sunxi_engine *engine)
+ {
+ 	struct drm_display_mode mode = {};
+@@ -1172,6 +1176,8 @@
+ 			   SUN4I_TCON1_CTL_SRC_SEL_MASK | SUN4I_TCON1_CTL_TCON_ENABLE,
+ 			   SUN4I_TCON1_CTL_TCON_ENABLE);
+ 	LaowuPalEnable(tcon, true);
++	if (LaowuWriteback)
++		LaowuCaptureInit(tcon);
+ 	dev_info(dev, "dual LCD fb%d 24 MHz DDMA, TV fb%d PAL 13.5 MHz DEBE\n",
+ 		 tcon->lcd->node, tcon->tv->node);
+ 	return 0;
+@@ -1192,6 +1198,8 @@
+ 
+ static void LaowuDualStop(struct sun4i_tcon *tcon)
+ {
++	if (LaowuWriteback)
++		LaowuCaptureExit(tcon);
+ 	LaowuPalEnable(tcon, false);
+ 	regmap_update_bits(tcon->regs, SUN4I_TCON1_CTL_REG,
+ 			   SUN4I_TCON1_CTL_TCON_ENABLE, 0);
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.h
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+@@ -238,6 +238,7 @@
+ };
+ 
+ struct sun4i_tcon {
++	struct LaowuCapture *capture;
+ 	void __iomem			*base;
+ 	struct fb_info			*lcd, *tv;
+ 	u32 lcd_palette[256];
+--- a/drivers/gpu/drm/sun4i/suniv_dual.h
++++ b/drivers/gpu/drm/sun4i/suniv_dual.h
+@@ -10,6 +10,8 @@
+ 
+ #if IS_ENABLED(CONFIG_SHIROGANE_TCON_DDMA) && IS_BUILTIN(CONFIG_DRM_SUN4I_BACKEND)
+ #define LAOWU_DUAL
++void LaowuCaptureInit(struct sun4i_tcon *tcon);
++void LaowuCaptureExit(struct sun4i_tcon *tcon);
+ int LaowuPalInit(struct sun4i_tcon *tcon, struct drm_display_mode *mode);
+ void LaowuPalEnable(struct sun4i_tcon *tcon, bool on);
+ void LaowuPalLayer(struct sunxi_engine *engine, struct fb_info *info);
+--- a/drivers/gpu/drm/sun4i/suniv_capture.c
++++ b/drivers/gpu/drm/sun4i/suniv_capture.c
+@@ -0,0 +1,253 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* One-shot tap of the existing ePass PAL output. F1C200s UM 5.3.5.33-35. */
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/mutex.h>
++#include <linux/regmap.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/sysfs.h>
++#include <drm/drm_device.h>
++#include "sun4i_backend.h"
++#include "sun4i_tcon.h"
++#include "sun4i_crtc.h"
++#include "suniv_dual.h"
++
++#ifdef LAOWU_DUAL
++#define WB_ENABLE	BIT(0)
++#define WB_ONLY		BIT(1)
++#define WB_BUSY		BIT(8)
++#define WB_ERROR	BIT(9)
++#define CAP_WIDTH	720U
++#define CAP_HEIGHT	576U
++#define CAP_BYTES	(CAP_WIDTH * CAP_HEIGHT * sizeof(u32))
++#define CAP_ALLOC	(PAGE_ALIGN(CAP_BYTES) + PAGE_SIZE)
++#define CAP_MARKER	0x5a
++
++struct LaowuCapture {
++	struct mutex lock;
++	struct regmap *regs;
++	struct device *dma_dev;
++	u32 *pixels;
++	dma_addr_t addr;
++	u32 ctl;
++	unsigned int rows;
++	int error;
++	bool armed;
++	bool ready;
++};
++
++/* A self-cleared ENABLE only means capture started. Also wait for the
++ * shadow load and the DRAM transfer, including on the release path.
++ */
++static int LaowuCaptureIdle(struct LaowuCapture *cap)
++{
++	u32 load;
++	int ret;
++
++	ret = regmap_read_poll_timeout(cap->regs, SUN4I_BACKEND_REGBUFFCTL_REG,
++				       load, !(load & SUN4I_BACKEND_REGBUFFCTL_LOADCTL),
++				       500, 80000);
++	if (ret)
++		return ret;
++	return regmap_read_poll_timeout(cap->regs, SUN4I_BACKEND_WBCTL_REG,
++					cap->ctl, !(cap->ctl & (WB_ENABLE | WB_BUSY)),
++					500, 120000);
++}
++
++static int LaowuCaptureCheck(struct LaowuCapture *cap)
++{
++	unsigned int x, y;
++
++	dma_rmb();
++	if (memchr_inv((u8 *)cap->pixels + CAP_BYTES, CAP_MARKER,
++		       CAP_ALLOC - CAP_BYTES))
++		return -EOVERFLOW;
++
++	/* An interlaced output might have written only one field. Reject
++	 * untouched pixels, even at the cost of a possible marker collision.
++	 */
++	for (y = 0; y < CAP_HEIGHT; y++) {
++		for (x = 0; x < CAP_WIDTH; x++)
++			if (cap->pixels[y * CAP_WIDTH + x] == 0x5a5a5a5a)
++				break;
++		if (x == CAP_WIDTH)
++			cap->rows++;
++		cond_resched();
++	}
++	return cap->rows == CAP_HEIGHT ? 0 : -ENODATA;
++}
++
++static int LaowuCaptureTake(struct LaowuCapture *cap)
++{
++	struct regmap *regs = cap->regs;
++	u32 size;
++	int ret;
++
++	cap->rows = 0;
++	ret = LaowuCaptureIdle(cap);
++	if (ret)
++		return ret;
++	if (cap->ctl & (WB_ONLY | WB_ERROR))
++		return -EIO;
++	ret = regmap_read(regs, SUN4I_BACKEND_DISSIZE_REG, &size);
++	if (ret || size != SUN4I_BACKEND_DISSIZE(CAP_WIDTH, CAP_HEIGHT))
++		return ret ? ret : -EINVAL;
++
++	cap->pixels = dma_alloc_wc(cap->dma_dev, CAP_ALLOC, &cap->addr, GFP_KERNEL);
++	if (!cap->pixels)
++		return -ENOMEM;
++	/* WBADD and WBLINEWIDTH count bits. WBADD has no high nibble. */
++	if ((u64)cap->addr + CAP_ALLOC > BIT_ULL(29))
++		return -ERANGE;
++	memset(cap->pixels, CAP_MARKER, CAP_ALLOC);
++	dma_wmb();
++	ret = regmap_write(regs, SUN4I_BACKEND_WBADD_REG, cap->addr << 3);
++	if (ret)
++		return ret;
++	ret = regmap_write(regs, SUN4I_BACKEND_WBLINEWIDTH_REG, CAP_WIDTH * 32);
++	if (ret)
++		return ret;
++
++	/* ARGB, WB_ONLY clear. Do not change the layer, CSC or TCON. */
++	cap->armed = true;
++	ret = regmap_write(regs, SUN4I_BACKEND_WBCTL_REG, WB_ENABLE);
++	if (ret)
++		return ret;
++	ret = regmap_write(regs, SUN4I_BACKEND_REGBUFFCTL_REG,
++			   SUN4I_BACKEND_REGBUFFCTL_AUTOLOAD_DIS |
++			   SUN4I_BACKEND_REGBUFFCTL_LOADCTL);
++	if (ret)
++		return ret;
++	ret = LaowuCaptureIdle(cap);
++	if (ret)
++		return ret;
++	cap->armed = false;
++	if (cap->ctl & WB_ERROR)
++		return -EIO;
++	return LaowuCaptureCheck(cap);
++}
++
++static int LaowuCaptureRelease(struct LaowuCapture *cap)
++{
++	int ret;
++
++	if (cap->armed) {
++		ret = LaowuCaptureIdle(cap);
++		if (ret)
++			return ret;
++		cap->armed = false;
++	}
++	if (cap->pixels) {
++		dma_free_wc(cap->dma_dev, CAP_ALLOC, cap->pixels, cap->addr);
++		cap->pixels = NULL;
++	}
++	cap->ready = false;
++	cap->rows = 0;
++	return 0;
++}
++
++static ssize_t LaowuCaptureShow(struct device *dev, struct device_attribute *attr,
++				char *buf)
++{
++	struct sun4i_tcon *tcon = dev_get_drvdata(dev);
++	struct LaowuCapture *cap = tcon->capture;
++	ssize_t len;
++
++	mutex_lock(&cap->lock);
++	len = scnprintf(buf, PAGE_SIZE,
++			"ready=%u rows=%u allocated=%u pending=%u error=%d wbctl=%08x\n",
++			cap->ready, cap->rows, !!cap->pixels, cap->armed, cap->error,
++			cap->ctl);
++	mutex_unlock(&cap->lock);
++	return len;
++}
++
++static ssize_t LaowuCaptureStore(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t len)
++{
++	struct sun4i_tcon *tcon = dev_get_drvdata(dev);
++	struct LaowuCapture *cap = tcon->capture;
++	int ret;
++
++	mutex_lock(&cap->lock);
++	if (sysfs_streq(buf, "1")) {
++		if (cap->pixels) {
++			ret = -EBUSY;
++			goto unlock;
++		}
++		ret = LaowuCaptureTake(cap);
++		cap->ready = !ret;
++	} else if (sysfs_streq(buf, "0")) {
++		ret = LaowuCaptureRelease(cap);
++	} else {
++		ret = -EINVAL;
++		goto unlock;
++	}
++	cap->error = ret;
++unlock:
++	mutex_unlock(&cap->lock);
++	return ret ? ret : (ssize_t)len;
++}
++static DEVICE_ATTR(debe_capture, 0600, LaowuCaptureShow, LaowuCaptureStore);
++
++static ssize_t LaowuFrameRead(struct file *file, struct kobject *kobj,
++			      struct bin_attribute *attr, char *buf,
++			      loff_t off, size_t count)
++{
++	struct sun4i_tcon *tcon = dev_get_drvdata(kobj_to_dev(kobj));
++	struct LaowuCapture *cap = tcon->capture;
++	ssize_t ret = -ENODATA;
++
++	/* sysfs clips off/count to the binary attribute's declared size. */
++	mutex_lock(&cap->lock);
++	if (cap->ready) {
++		memcpy(buf, (u8 *)cap->pixels + off, count);
++		ret = count;
++	}
++	mutex_unlock(&cap->lock);
++	return ret;
++}
++static struct bin_attribute LaowuFrame =
++	__BIN_ATTR(debe_frame, 0400, LaowuFrameRead, NULL, CAP_BYTES);
++static struct attribute *LaowuAttrs[] = { &dev_attr_debe_capture.attr, NULL };
++static struct bin_attribute *LaowuBinAttrs[] = { &LaowuFrame, NULL };
++static const struct attribute_group LaowuCaptureGroup = {
++	.attrs = LaowuAttrs,
++	.bin_attrs = LaowuBinAttrs,
++};
++
++void LaowuCaptureInit(struct sun4i_tcon *tcon)
++{
++	struct LaowuCapture *cap;
++	int ret;
++
++	cap = devm_kzalloc(tcon->dev, sizeof(*cap), GFP_KERNEL);
++	if (!cap) {
++		dev_warn(tcon->dev, "DEBE capture unavailable: no memory\n");
++		return;
++	}
++	mutex_init(&cap->lock);
++	cap->regs = tcon->crtc->engine->regs;
++	cap->dma_dev = tcon->drm->dev;
++	tcon->capture = cap;
++	ret = sysfs_create_group(&tcon->dev->kobj, &LaowuCaptureGroup);
++	if (ret) {
++		tcon->capture = NULL;
++		dev_warn(tcon->dev, "DEBE capture unavailable: %d\n", ret);
++	}
++}
++
++void LaowuCaptureExit(struct sun4i_tcon *tcon)
++{
++	struct LaowuCapture *cap = tcon->capture;
++
++	if (!cap)
++		return;
++	/* Removal drains active sysfs callbacks before the clocks stop. */
++	sysfs_remove_group(&tcon->dev->kobj, &LaowuCaptureGroup);
++	if (LaowuCaptureRelease(cap))
++		dev_err(tcon->dev, "DEBE still busy, retaining DMA memory until reboot\n");
++	tcon->capture = NULL;
++}
++#endif
