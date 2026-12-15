@@ -1,0 +1,138 @@
+--- a/drivers/gpu/drm/sun4i/sun4i_backend.c
++++ b/drivers/gpu/drm/sun4i/sun4i_backend.c
+@@ -30,6 +30,7 @@
+ #include "sun4i_panic.h"
+ #include "sunxi_engine.h"
+ #include "suniv_dual.h"
++#include "suniv_pixels.h"
+ 
+ #include <linux/delay.h>
+ #include <linux/kobject.h>
+@@ -1126,6 +1127,71 @@
+ 		bat_hwc_glyph(pat, g[i], nx + i * 16, 34, 2);
+ }
+ 
++#ifdef LAOWU_DUAL
++/* The DRM planes can remain unchanged for the lifetime of a menu.
++ * Keep only the background underneath the icon, so an asynchronous sysfs
++ * write can restore it without retaining GEM buffers or reading WC memory.
++ * All access is protected by bat_hwc_lock.
++ */
++static struct fb_info *LaowuBatteryLcd;
++static u16 LaowuBackground[BAT_HWC_H][BAT_HWC_W];
++static u32 LaowuPattern[BAT_HWC_WORDS];
++
++static void LaowuBatteryDraw(int y, u16 *row)
++{
++	u32 color = bat_hwc.color;
++	u16 src = ((color >> 8) & 0xf800) | ((color >> 5) & 0x7e0) |
++		  ((color >> 3) & 31);
++	int x;
++
++	memcpy(row, LaowuBackground[y], sizeof(LaowuBackground[y]));
++	if (!bat_hwc.enabled)
++		return;
++	for (x = 0; x < BAT_HWC_W; x++)
++		if (LaowuPattern[y * 2 + x / 32] & BIT(x % 32))
++			row[x] = LaowuMix(row[x], src, color >> 24);
++}
++
++static void LaowuBatteryRefresh(void)
++{
++	struct fb_info *lcd = LaowuBatteryLcd;
++	u16 row[BAT_HWC_W];
++	int y;
++
++	bat_hwc_render(LaowuPattern);
++	if (!lcd)
++		return;
++	for (y = 0; y < BAT_HWC_H; y++) {
++		u16 *dst = (u16 *)(lcd->screen_buffer +
++				(y + BAT_HWC_PAD) * lcd->fix.line_length);
++
++		LaowuBatteryDraw(y, row);
++		memcpy(dst + lcd->var.xres - BAT_HWC_PAD - BAT_HWC_W,
++		       row, sizeof(row));
++	}
++	wmb();
++}
++
++void LaowuWriteRow(struct fb_info *lcd, int y, u16 *row)
++{
++	int r = y - BAT_HWC_PAD;
++	u8 *dst = lcd->screen_buffer + y * lcd->fix.line_length;
++	u16 *icon = row + lcd->var.xres - BAT_HWC_PAD - BAT_HWC_W;
++
++	if (r < 0 || r >= BAT_HWC_H) {
++		memcpy(dst, row, lcd->fix.line_length);
++		return;
++	}
++	mutex_lock(&bat_hwc_lock);
++	LaowuBatteryLcd = lcd;
++	memcpy(LaowuBackground[r], icon, sizeof(LaowuBackground[r]));
++	if (bat_hwc.enabled)
++		LaowuBatteryDraw(r, icon);
++	memcpy(dst, row, lcd->fix.line_length);
++	mutex_unlock(&bat_hwc_lock);
++}
++#endif
++
+ /* program the HWC registers; must be called with bat_hwc_lock held */
+ static void bat_hwc_apply(void)
+ {
+@@ -1137,6 +1203,12 @@
+ 
+ 	if (!backend)
+ 		return;
++#ifdef LAOWU_DUAL
++	if (backend->dual) {
++		LaowuBatteryRefresh();
++		return;
++	}
++#endif
+ 	regs = backend->engine.regs;
+ 
+ 	if (!bat_hwc.enabled) {
+@@ -1418,6 +1490,10 @@
+ 	u32 addr;
+ 
+ 	if (!info) {
++		mutex_lock(&bat_hwc_lock);
++		LaowuBatteryLcd = NULL;
++		memset(LaowuBackground, 0, sizeof(LaowuBackground));
++		mutex_unlock(&bat_hwc_lock);
+ 		regmap_write(regs, SUN4I_BACKEND_MODCTL_REG, 0);
+ 		sun4i_backend_commit(engine);
+ 		return;
+@@ -1706,8 +1782,7 @@
+ 		srgn_splash_handover_init(dev, backend);
+ 	}
+ 
+-	if (!backend->dual)
+-		battery_hwc_init(dev, backend);
++	battery_hwc_init(dev, backend);
+ 	debe_palette_init(dev, backend);
+ 
+ 	backend->quirks = quirks;
+--- a/drivers/gpu/drm/sun4i/suniv_dual.h
++++ b/drivers/gpu/drm/sun4i/suniv_dual.h
+@@ -13,6 +13,7 @@
+ int LaowuPalInit(struct sun4i_tcon *tcon, struct drm_display_mode *mode);
+ void LaowuPalEnable(struct sun4i_tcon *tcon, bool on);
+ void LaowuPalLayer(struct sunxi_engine *engine, struct fb_info *info);
++void LaowuWriteRow(struct fb_info *lcd, int y, u16 *row);
+ void LaowuPalette(u32 *colors);
+ int LaowuCheck(struct drm_crtc_state *state);
+ void LaowuCompose(struct drm_crtc *crtc, struct fb_info *lcd);
+--- a/drivers/gpu/drm/sun4i/suniv_compose.c
++++ b/drivers/gpu/drm/sun4i/suniv_compose.c
+@@ -171,8 +171,7 @@
+ 			if (p->s && y >= p->top && y < p->bottom)
+ 				LaowuRow(p, y, tcon->lcd_row, tcon->lcd_palette);
+ 		}
+-		memcpy(lcd->screen_buffer + y * lcd->fix.line_length,
+-		       tcon->lcd_row, sizeof(tcon->lcd_row));
++		LaowuWriteRow(lcd, y, tcon->lcd_row);
+ 		if (!(y & 31))
+ 			cond_resched();
+ 	}

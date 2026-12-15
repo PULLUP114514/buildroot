@@ -4,10 +4,16 @@
 
 依据 [F1C200s User Manual v1.2](https://linux-sunxi.org/images/5/56/Allwinner_F1C200s_User_Manual_V1.2.pdf) 的 5.1.5.15、5.1.5.28 和 3.2.5.23，TCON0 可选 DMA，TCON1 的数据源不含 DMA。保留 RGB 引脚映射，使用 216 MHz、LCD /9、TV 27 MHz 再 /2。复用 sun4i_tv 的 PAL 625 行模式、suniv DAC 和 DEBE 的 RGB 转 YUV。若时钟、DDMA 或帧缓冲初始化失败，驱动会回收已分配资源并在 dmesg 报错。
 
-支持原程序用到的 RGB565、ARGB8888、ARGB1555、C8、NV12，以及 XRGB8888、RGB888。支持源裁剪、屏幕边缘裁剪、最近邻缩放、全局和像素透明度、线性和 Allwinner MB32 NV12。NV12 采用 BT.601 限幅转换，分块缓冲必须有充足的整块填充。C8 沿用 /sys/kernel/debe_palette/palette。只写映射或调色板而不提交 DRM 帧时，变化等下一次提交才会显示。双屏时停用原来直接改写 DEBE 的 panic 图和独立电量硬件光标，避免覆盖电视。
+支持原程序用到的 RGB565、ARGB8888、ARGB1555、C8、NV12，以及 XRGB8888、RGB888。支持源裁剪、屏幕边缘裁剪、最近邻缩放、全局和像素透明度、线性和 Allwinner MB32 NV12。NV12 采用 BT.601 限幅转换，分块缓冲必须有充足的整块填充。C8 沿用 /sys/kernel/debe_palette/palette。只写映射或调色板而不提交 DRM 帧时，变化等下一次提交才会显示。双屏时停用原来直接改写 DEBE 的 panic 图。0038 把电量光标移到 LCD 软件合成路径。
 
 ## 验证
 
 在仓库根目录构建内核后运行 `board/rhodesisland/epass/tests/dual-pixels.sh`。测试从实际构建目录提取逐行合成函数，检查分块边界、裁剪、叠加、调色板、缩放和颜色。它无法验证硬件取数、隔行同步和带宽。实机请检查 dmesg 中的 dual LCD、/proc/fb、/sys/class/graphics/fb0/scanout 和原应用的视频与菜单叠加。连续播放期间切换菜单并在电视输入，确认两个画面独立。
 
 软件合成有 CPU 成本，颜色量化、单缓冲撕裂和掉帧需实测。DDMA 端口地址仍是实验假设。仅 srgn,dual-display 设备树启用此路径，普通 laowu 仍用原硬件图层。
+
+## 保留电量图标（0038）
+
+双屏模式继续通过 /sys/kernel/battery_hwc 使用原电量守护进程和图案。驱动为 LCD 右上角的 64×64 像素保留一份未叠加背景（8 KiB），图层提交时逐行更新。静态菜单没有新提交时，电量与充电状态变化仍可单独重画这块区域。关闭图标会还原最近的背景。两种更新使用同一把锁，解除绑定时先断开显存引用。双屏模式的更新不访问 TV 的硬件光标寄存器。
+
+dual-pixels.sh 会用实际图案代码测试电量从满到空、背景更新、隐藏图标后整幅画面还原。普通 laowu 仍使用 DEBE 硬件光标。

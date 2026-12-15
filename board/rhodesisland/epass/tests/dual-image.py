@@ -33,6 +33,7 @@ with TemporaryDirectory() as tmp:
         print(image, "OK")
 
 for name in ("etc/init.d/S01app", "etc/init.d/S16tvbasic", "usr/sbin/lcd-ddma",
+             "etc/init.d/S15battery_hwcd", "usr/sbin/battery_hwcd",
              "root/app_360", "usr/bin/tv-basic"):
     data = check_output(["unsquashfs", "-cat", images / "rootfs.squashfs", name])
     assert data == (Path("output/target") / name).read_bytes(), name

@@ -8,7 +8,6 @@ PIDFILE=/var/run/battery_hwcd.pid
 
 start() {
 	/usr/sbin/lcd-ddma active && return 0
-	/usr/sbin/lcd-ddma dual && return 0
 	command -v battery_hwcd > /dev/null || exit 0
 	echo "battery_hwcd: starting" > /dev/kmsg
 	start-stop-daemon -S -q -m -b -p "$PIDFILE" -x "$(command -v battery_hwcd)"

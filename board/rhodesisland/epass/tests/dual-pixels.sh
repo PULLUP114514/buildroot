@@ -68,3 +68,61 @@ C
 cc -Wall -Werror -O2 -fsanitize=undefined,bounds -I"$src" "$work/check.c" -o "$work/check"
 "$work/check"
 echo "Laowu scanline tests passed"
+
+cat > "$work/icon.c" <<'C'
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+typedef int8_t s8;
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+#define LAOWU_DUAL
+#define BIT(i) (1u << (i))
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof(a[0]))
+#define DEFINE_MUTEX(name) int name
+#define mutex_lock(p) assert(++*(p)==1)
+#define mutex_unlock(p) assert(--*(p)==0)
+#define wmb() ((void)0)
+#include "suniv_pixels.h"
+struct fb_info {
+	u8 *screen_buffer;
+	struct { int xres; } var;
+	struct { int line_length; } fix;
+};
+C
+sed -n '/^#define BAT_HWC_W[[:space:]]/,/^\/\* program the HWC registers/p' \
+	"$src/sun4i_backend.c" >> "$work/icon.c"
+cat >> "$work/icon.c" <<'C'
+int main(void)
+{
+	static u16 pixels[640][360];
+	struct fb_info lcd = {(u8 *)pixels, {360}, {720}};
+	u16 row[360];
+	memset(row, 0x11, sizeof(row));
+	for (int y=0; y<640; y++)
+		LaowuWriteRow(&lcd,y,row);
+	bat_hwc.enabled=true;
+	bat_hwc.color=0xffff0000;
+	bat_hwc.percent=100;
+	LaowuBatteryRefresh();
+	assert(pixels[12][292]==0xf800 && pixels[11][292]==0x1111);
+	assert(pixels[15][295]==0xf800);
+	bat_hwc.percent=0;
+	LaowuBatteryRefresh();
+	assert(pixels[15][295]==0x1111);
+	memset(row,0x22,sizeof(row));
+	LaowuWriteRow(&lcd,12,row);
+	assert(pixels[12][292]==0xf800);
+	bat_hwc.enabled=false;
+	LaowuBatteryRefresh();
+	for (int y=0; y<640; y++)
+		for (int x=0; x<360; x++)
+			assert(pixels[y][x] == (y==12 ? 0x2222 : 0x1111));
+	return 0;
+}
+C
+cc -Wall -Werror -O2 -fsanitize=undefined,bounds -I"$src" "$work/icon.c" -o "$work/icon"
+"$work/icon"
+echo "Laowu battery overlay and background restoration passed"
