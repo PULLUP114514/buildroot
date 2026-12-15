@@ -1,0 +1,76 @@
+--- a/include/linux/suniv-ddma.h
++++ b/include/linux/suniv-ddma.h
+@@ -5,7 +5,7 @@
+ #include <linux/fb.h>
+ #include <linux/platform_device.h>
+ 
+-int LaowuStart(struct platform_device *pdev, void __iomem *base,
++int LaowuStart(struct platform_device *pdev, void __iomem *base, bool lcd_only,
+ 		struct fb_info **out);
+ void LaowuStop(struct fb_info *info);
+ struct fb_info *LaowuTvBuffer(struct device *dev);
+--- a/drivers/staging/shirogane/tcon-ddma.c
++++ b/drivers/staging/shirogane/tcon-ddma.c
+@@ -286,7 +286,7 @@
+ }
+ 
+ /* In dual mode sun4i owns the bus, reset, register mapping and PLL. */
+-int LaowuStart(struct platform_device *pdev, void __iomem *base,
++int LaowuStart(struct platform_device *pdev, void __iomem *base, bool lcd_only,
+ 		struct fb_info **out)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -304,7 +304,10 @@
+ 		goto free;
+ 	lcd->swap = of_property_read_bool(dev->of_node, "srgn,swap-b-r");
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+-	lcd->div = base ? 9 : DCLK_DIV;
++	/* Concurrent VE decoding and DEFE writeback can starve the
++	 * FIFO at 24 MHz. Keep the original dual-display clock plan.
++	 */
++	lcd->div = base ? (lcd_only ? 14 : 9) : DCLK_DIV;
+ 	if (base) {
+ 		lcd->base = base;
+ 		lcd->mod = devm_clk_get(dev, "tcon-ch0");
+@@ -349,8 +352,10 @@
+ 
+ 	if (base) {
+ 		ret = -ERANGE;
+-		if (clk_get_rate(lcd->mod) != 24000000UL * lcd->div)
++		if (clk_get_rate(lcd->mod) != 216000000UL)
+ 			goto release;
++		info->var.pixclock = DIV_ROUND_CLOSEST_ULL(1000000000000ULL * lcd->div,
++							 216000000U);
+ 		goto start;
+ 	}
+ 	ret = clk_set_rate(lcd->mod, 24000000UL * DCLK_DIV);
+@@ -420,7 +425,7 @@
+ 
+ static int LcdProbe(struct platform_device *pdev)
+ {
+-	return LaowuStart(pdev, NULL, NULL);
++	return LaowuStart(pdev, NULL, false, NULL);
+ }
+ 
+ void LaowuStop(struct fb_info *info)
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -1172,7 +1172,8 @@
+ 		if (ret)
+ 			goto pll;
+ 	}
+-	ret = LaowuStart(to_platform_device(dev), tcon->base, &tcon->lcd);
++	ret = LaowuStart(to_platform_device(dev), tcon->base, tcon->lcd_only,
++			  &tcon->lcd);
+ 	if (ret) {
+ 		stalled = ret == -ENOLINK;
+ 		goto parent;
+@@ -1223,7 +1224,7 @@
+ 
+ 	if (tcon->lcd_only) {
+ 		LaowuFeInit(tcon);
+-		dev_info(dev, "LCD only fb%d 24 MHz DDMA, DEBE and TV off\n",
++		dev_info(dev, "LCD only fb%d 216 MHz / 14 DDMA, DEBE and TV off\n",
+ 			 tcon->lcd->node);
+ 		return 0;
+ 	}

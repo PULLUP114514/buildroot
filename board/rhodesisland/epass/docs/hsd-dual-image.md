@@ -39,7 +39,7 @@ pidof app_360
 pidof tv-basic
 ```
 
-HSD 正常使用 DDMA 时应显示 `red/blue swap disabled` 和 `dclk=24000000`。检查菜单、视频叠加、电量图标及画面上下边缘。播放 NV12 视频期间两次查看 `lcd-ddma status`，根据 [DEFE 计数器](defe-writeback.md) 判断实际回写情况。
+HSD 正常使用 DDMA 时应显示 `red/blue swap disabled`。[单屏 DDMA](lcd-only.md) 使用 `dclk=15428571`，双屏使用 `dclk=24000000`。检查菜单、视频叠加、电量图标及画面上下边缘。播放 NV12 视频期间两次查看 `lcd-ddma status`，根据 [DEFE 计数器](defe-writeback.md) 判断实际回写情况。
 
 单屏 DDMA 应显示 `LCD-only DRM with DDMA`，只有 fb0，首次向导结束后有 app_360，无 tv-basic。若出现 `LCD DDMA stalled`，参阅[启动与诊断](dual-startup.md)。仅在双屏模式下执行 `echo '?6*7' > /run/tv-basic.in`，确认只有电视终端显示 42。[DEBE 抓帧](debe-capture.md) 只用于检查电视输出。
 

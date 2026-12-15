@@ -105,7 +105,7 @@ static int LockClock(struct Clock *c, int rate)
 #define clk_prepare_enable EnableClock
 #define clk_disable_unprepare(c) assert((c) && --(c)->users==0)
 #define to_platform_device(d) (d)
-#define LaowuStart(d,b,out) (assert(ch0.locks), result ? result : (*(out)=&lcd,0))
+#define LaowuStart(d,b,only,out) (assert((only)==LcdOnly && ch0.locks), result ? result : (*(out)=&lcd,0))
 #define LaowuStop(l) (assert(!attached && (l)==&lcd), ++stopped)
 #define LaowuBatteryDetach() (attached=false)
 #define LaowuFeInit(t) (assert((t)->lcd && ++fe==1))
