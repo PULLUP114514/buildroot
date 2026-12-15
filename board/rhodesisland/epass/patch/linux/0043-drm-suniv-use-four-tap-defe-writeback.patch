@@ -1,0 +1,115 @@
+--- a/drivers/gpu/drm/sun4i/sun4i_frontend.c
++++ b/drivers/gpu/drm/sun4i/sun4i_frontend.c
+@@ -531,9 +531,47 @@
+ }
+ EXPORT_SYMBOL(sun4i_frontend_update_formats);
+ 
++/* Suniv has four 32-word coefficient banks (UM 5.2.5.38-41).
++ * Both axes use four taps. The A-series horizontal table has eight,
++ * split across two words, and cannot be used here.
++ */
++static int SunivWritebackFilters(struct sun4i_frontend *fe,
++				 u32 h0, u32 v0, u32 h1, u32 v1)
++{
++	struct regmap *regs = fe->regs;
++	const u32 access = SUN4I_FRONTEND_FRM_CTRL_COEF_ACCESS_CTRL;
++	const u32 grant = SUN4I_FRONTEND_STATUS_COEF_ACCESS_STATUS;
++	const u32 *table = sun4i_frontend_scaler_coef;
++	u32 status, i;
++	int ret;
++
++	h0 = sun4i_frontend_coef_ofst(h0) * 32;
++	v0 = sun4i_frontend_coef_ofst(v0) * 32;
++	h1 = sun4i_frontend_coef_ofst(h1) * 32;
++	v1 = sun4i_frontend_coef_ofst(v1) * 32;
++	regmap_write_bits(regs, SUN4I_FRONTEND_FRM_CTRL_REG, access, access);
++	ret = regmap_read_poll_timeout(regs, SUN4I_FRONTEND_STATUS_REG,
++				       status, status & grant, 10, 1000);
++	if (!ret) {
++		for (i = 0; i < 32; i++) {
++			regmap_write(regs, SUN4I_FRONTEND_CH0_HORZCOEF0_REG(i), table[h0 + i]);
++			regmap_write(regs, SUN4I_FRONTEND_CH0_VERTCOEF_REG(i), table[v0 + i]);
++			regmap_write(regs, SUN4I_FRONTEND_CH1_HORZCOEF0_REG(i), table[h1 + i]);
++			regmap_write(regs, SUN4I_FRONTEND_CH1_VERTCOEF_REG(i), table[v1 + i]);
++		}
++	}
++	/* While the CPU owns RAM the scaler sees a fixed coefficient. */
++	regmap_write_bits(regs, SUN4I_FRONTEND_FRM_CTRL_REG, access, 0);
++	if (ret)
++		return ret;
++	return regmap_read_poll_timeout(regs, SUN4I_FRONTEND_STATUS_REG,
++					status, !(status & grant), 10, 1000);
++}
++
+ static int SunivSetScale(struct sun4i_frontend *frontend,
+ 			 const struct drm_format_info *format, u32 luma_width,
+-			 u32 luma_height, u32 width, u32 height)
++			 u32 luma_height, u32 width, u32 height,
++			 bool writeback)
+ {
+ 	u32 chroma_width, chroma_height;
+ 
+@@ -560,6 +598,12 @@
+ 	regmap_write(frontend->regs, SUN4I_FRONTEND_CH1_VERTFACT_REG,
+ 		     (chroma_height << 16) / height);
+ 
++	if (writeback)
++		return SunivWritebackFilters(frontend, (luma_width << 3) / width,
++					    (luma_height << 3) / height,
++					    (chroma_width << 3) / width,
++					    (chroma_height << 3) / height);
++
+ 	/* Reload the FIR kernels to match the actual scaling ratio. */
+ 	return sun4i_frontend_scaler_setup(frontend,
+ 				    (luma_width << 3) / width,
+@@ -574,7 +618,7 @@
+ 	struct drm_plane_state *state = plane->state;
+ 
+ 	SunivSetScale(frontend, state->fb->format, state->src_w >> 16,
+-		      state->src_h >> 16, state->crtc_w, state->crtc_h);
++		      state->src_h >> 16, state->crtc_w, state->crtc_h, false);
+ 	regmap_write_bits(frontend->regs, SUN4I_FRONTEND_FRM_CTRL_REG,
+ 			  SUN4I_FRONTEND_FRM_CTRL_REG_RDY,
+ 			  SUN4I_FRONTEND_FRM_CTRL_REG_RDY);
+@@ -606,7 +650,7 @@
+ 	regmap_write(fe->regs, SUN4I_FRONTEND_LINESTRD1_REG, uv);
+ 	regmap_write(fe->regs, SUN4I_FRONTEND_BUF_ADDR0_REG, j->y);
+ 	regmap_write(fe->regs, SUN4I_FRONTEND_BUF_ADDR1_REG, j->uv);
+-	return SunivSetScale(fe, nv12, j->width, j->height, j->out_w, j->out_h);
++	return SunivSetScale(fe, nv12, j->width, j->height, j->out_w, j->out_h, true);
+ }
+ #endif
+ 
+--- a/drivers/gpu/drm/sun4i/suniv_scaler.c
++++ b/drivers/gpu/drm/sun4i/suniv_scaler.c
+@@ -63,7 +63,6 @@
+ 	u32 *pixels = sc->pixels;
+ 	u32 ctrl = FE_OUT_DRAM_ONLY | FE_WB_EN |
+ 		   SUN4I_FRONTEND_FRM_CTRL_REG_RDY |
+-		   SUN4I_FRONTEND_FRM_CTRL_COEF_RDY |
+ 		   SUN4I_FRONTEND_FRM_CTRL_FRM_START;
+ 	int ret;
+ 
+@@ -80,7 +79,7 @@
+ 	if (ret)
+ 		return ret;
+ 	regmap_write(regs, FE_WB_ADDR, sc->dma);
+-	/* Release coefficient RAM (bit 23) and latch all settings together. */
++	/* The scaler owns coefficient RAM again. Latch and start the frame. */
+ 	regmap_write(regs, SUN4I_FRONTEND_FRM_CTRL_REG, ctrl);
+ 	ret = regmap_read_poll_timeout(regs, SUN4I_FRONTEND_STATUS_REG, sc->status,
+ 				       LaowuFeComplete(sc->status, pixels, n), 80, 30000);
+@@ -121,7 +120,12 @@
+ 	ret = LaowuFeRun(sc, &j);
+ 	if (ret)
+ 		return ret;
+-	return LaowuBarsValid(sc->pixels) ? 0 : -EILSEQ;
++	if (LaowuBarsValid(sc->pixels))
++		return 0;
++	dev_warn(sc->dma_dev, "DEFE bars R=%08x B=%08x W=%08x K=%08x\n",
++		 sc->pixels[8 * 32 + 8], sc->pixels[8 * 32 + 24],
++		 sc->pixels[24 * 32 + 8], sc->pixels[24 * 32 + 24]);
++	return -EILSEQ;
+ }
+ 
+ static void LaowuFeStop(struct LaowuScaler *sc)

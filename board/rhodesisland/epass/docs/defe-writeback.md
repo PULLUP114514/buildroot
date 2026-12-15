@@ -39,3 +39,11 @@ cat defe_writeback
 ## 离线回归
 
 仓库根目录运行 `board/rhodesisland/epass/tests/defe-writeback.sh`。脚本提取构建目录里的任务筛选、测试图、轮询和混合代码，用模拟寄存器检验成功、空帧、超时、颜色错误、越界、尾像素缺失和回退分支。主机启用 UBSan，有交叉编译器和 qemu-arm 时再跑 ARM 版。实际寄存器配置、时钟、颜色和带宽仍须上板确认。
+
+## HSD 实机自检返回 -84（0043）
+
+HSD 0.6 启动时出现过 `DEFE writeback disabled (-84, status=00000021 irq=000004ff)`。此处 -84 表示已经检查回写首尾和保护字，但红、蓝、白、黑四个中心采样至少有一个不符。驱动会退回软件合成，所以此错误和 LCD 是否真的收到像素需要分别检查。
+
+[全志用户手册第 196 页](https://www.thirtythreeforty.net/posts/trying-the-f1c200s/Allwinner_F1C200s_User_Manual_V1.1.pdf#page=196) 明确横纵都是四抽头，系数寄存器见[第 210–211 页](https://www.thirtythreeforty.net/posts/trying-the-f1c200s/Allwinner_F1C200s_User_Manual_V1.1.pdf#page=210)。原来水平滤波沿用 A 系列的八抽头表，拆成两组各 32 个字。回写路径现在按亮度和色度各自的水平、垂直比例选取四抽头系数，每组写 32 个字。先确认 CPU 拿到系数 RAM，写完后清访问位并等待硬件接管，再启动回写。普通单屏 DRM 的原始系数流程保持不变。
+
+颜色校验标准保持不变。若再报 -84，串口会先打印 `DEFE bars R=... B=... W=... K=...`，用于判断颜色顺序、亮度和地址是否异常。运行 `board/rhodesisland/epass/tests/defe-coefficients.sh` 检查自检使用的四组地址、每相位系数和及两种超时，再运行 `board/rhodesisland/epass/tests/defe-writeback.sh` 检查启动位和软件回退。两项都是离线检查。

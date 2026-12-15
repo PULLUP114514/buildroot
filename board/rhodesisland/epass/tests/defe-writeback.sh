@@ -30,6 +30,7 @@ struct sun4i_frontend { struct regmap *regs; };
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define dma_wmb() ((void)0)
 #define dma_rmb() ((void)0)
+#define dev_warn(...) ((void)0)
 #include "suniv_scaler.h"
 C
 sed -n '/^#define FE_WB_ADDR/,/^};/p' "$src/suniv_scaler.c" >> "$work/fe.c"
@@ -54,7 +55,7 @@ static void Write(struct regmap *r, u32 addr, u32 value)
 		r->status = 0;
 		return;
 	}
-	assert((value & 5) == 5 && r->dest == 0x200000 && !r->irq);
+	assert(value == (BIT(16) | BIT(11) | 5) && r->dest == 0x200000 && !r->irq);
 	if (fault == EMPTY)
 		return;
 	if (fault == BUSY)
