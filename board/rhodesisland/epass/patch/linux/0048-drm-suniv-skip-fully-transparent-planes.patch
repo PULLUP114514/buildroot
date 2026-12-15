@@ -1,0 +1,26 @@
+--- a/drivers/gpu/drm/sun4i/suniv_compose.c
++++ b/drivers/gpu/drm/sun4i/suniv_compose.c
+@@ -183,6 +183,14 @@
+ 	}
+ }
+ 
++/* Use the same alpha precision as the actual RGB565 blender. An
++ * invisible plane still belongs to the DRM state and owns its buffers.
++ */
++static bool LaowuVisible(const struct LaowuPlane *p, u16 alpha)
++{
++	return (alpha >> 8) && p->left < p->right && p->top < p->bottom;
++}
++
+ void LaowuCompose(struct drm_crtc *crtc, struct fb_info *lcd)
+ {
+ 	struct sun4i_tcon *tcon = drm_crtc_to_sun4i_crtc(crtc)->tcon;
+@@ -202,7 +210,7 @@
+ 		p->top = max(0, s->crtc_y);
+ 		p->right = min(360, s->crtc_x + (int)s->crtc_w);
+ 		p->bottom = min(640, s->crtc_y + (int)s->crtc_h);
+-		if (p->left >= p->right || p->top >= p->bottom)
++		if (!LaowuVisible(p, s->alpha))
+ 			continue;
+ 		p->step_x = s->src_w / s->crtc_w;
+ 		p->step_y = s->src_h / s->crtc_h;

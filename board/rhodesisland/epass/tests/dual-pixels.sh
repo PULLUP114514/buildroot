@@ -58,6 +58,16 @@ static void CheckC8(void)
 	u32 raw[256], packed[256];
 	u16 row[360], expected[360];
 
+	p.bottom = 640;
+	assert(!LaowuVisible(&p, 0) && !LaowuVisible(&p, 255));
+	assert(LaowuVisible(&p, 256) && LaowuVisible(&p, 65535));
+	p.left = 360;
+	assert(!LaowuVisible(&p, 65535));
+	p.left = 0;
+	p.top = 640;
+	assert(!LaowuVisible(&p, 65535));
+	p.top = 0;
+
 	memset(row, 0xab, sizeof(row));
 	for (int i=0; i<256; i++)
 		raw[i] = (u32)i * 0x01000000 | ((i * 0x7135u) & 0xffffff);
