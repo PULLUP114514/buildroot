@@ -1,36 +1,3 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR X11)
 #include "laowu.dts"
-#include <dt-bindings/dma/sun4i-a10.h>
-#include <dt-bindings/clock/suniv-ccu-f1c100s.h>
-#include <dt-bindings/reset/suniv-ccu-f1c100s.h>
-
-/ {
-	fragment@4 {
-		target = <&tcon0>;
-		__overlay__ {
-			srgn,dual-display;
-			srgn,panel-init = <&st7701initseq>;
-			srgn,tv-encoder = <&tve0>;
-			dmas = <&dma SUN4I_DMA_DEDICATED 2>;
-			dma-names = "lcd";
-			clocks = <&ccu CLK_BUS_LCD>, <&ccu CLK_TCON>,
-				 <&ccu CLK_TVE1_CLK>, <&ccu CLK_BUS_TVE>,
-				 <&ccu CLK_TVE2_CLK>;
-			clock-names = "ahb", "tcon-ch0", "tcon-ch1", "tv-bus", "tv-2x";
-			assigned-clock-rates = <216000000>;
-			resets = <&ccu RST_BUS_LCD>, <&ccu RST_BUS_TVE>;
-			reset-names = "lcd", "tv";
-		};
-	};
-
-	fragment@5 {
-		target = <&be0>;
-		__overlay__ { srgn,dual-display; };
-	};
-
-	/* The TCON driver owns the internal encoder. No extra KMS connector. */
-	fragment@6 {
-		target = <&tve0>;
-		__overlay__ { status = "disabled"; };
-	};
-};
+#include "dual-rgb.dtsi"
