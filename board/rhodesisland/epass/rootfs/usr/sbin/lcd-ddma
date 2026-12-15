@@ -1,6 +1,17 @@
 #!/bin/sh
 # "active" is the bars-only profile and must never suppress dual DRM startup.
 tcon=/proc/device-tree/soc/lcd-controller@1c0c000
+fallback=/sys/module/sun4i_tcon/parameters/lcd_fallback
+if [ -e "$tcon/srgn,dual-display" ] && [ -r "$fallback" ] && [ "$(cat "$fallback")" = Y ]; then
+    case "${1:-status}" in
+        dual|active) exit 1 ;;
+        status)
+            echo "LCD DDMA stalled at boot. DEBE drives the LCD only. TV OUT is off."
+            echo "Check dmesg for LCDC DDMA and LCD probe"
+            exit 0
+            ;;
+    esac
+fi
 case "${1:-status}" in
     dual) test -e "$tcon/srgn,dual-display" ;;
     active)

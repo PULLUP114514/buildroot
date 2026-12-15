@@ -1,6 +1,6 @@
 # 双屏启动与诊断
 
-保留 S01app、首次向导、原有 app_360、SD 挂载和 USB 服务。lcd-ddma active 只在独立彩条模式返回成功。lcd-ddma dual 通过 TCON 设备树属性判断双屏模式，不依赖 probe 是否成功。
+保留 S01app、首次向导、原有 app_360、SD 挂载和 USB 服务。lcd-ddma active 只在独立彩条模式返回成功。lcd-ddma dual 检查 TCON 设备树属性和内核的 `lcd_fallback` 标志。如果[开机取数检查](lcd-probe.md)失败，`lcd-ddma status` 显示 LCD 已回到 DEBE 单屏，S16tvbasic 跳过电视终端。旧内核没有这个标志时仍按原设备树属性判断。
 
 S16tvbasic 在双屏配置下后台等待 fb1 最多十秒，然后启动 /usr/bin/tv-basic。等待不会阻塞 LCD 主界面。S15battery_hwcd 在双屏下继续运行，内核在 LCD 上合成电量图标。普通启动不启用电视终端。
 
