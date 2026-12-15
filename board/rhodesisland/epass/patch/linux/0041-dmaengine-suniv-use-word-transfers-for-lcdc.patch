@@ -1,0 +1,120 @@
+--- a/drivers/dma/sun4i-dma.c
++++ b/drivers/dma/sun4i-dma.c
+@@ -99,6 +99,8 @@
+ /* General register offsets */
+ #define SUN4I_DMA_IRQ_ENABLE_REG		0x0
+ #define SUN4I_DMA_IRQ_PENDING_STATUS_REG	0x4
++#define SUNIV_DMA_PTY_CFG_REG			0x8
++#define SUNIV_DMA_AUTO_GATE_DISABLE		BIT(16)
+ 
+ /* Normal DMA register offsets */
+ #define SUN4I_NDMA_CHANNEL_REG_BASE(n)		(0x100 + (n) * 0x20)
+@@ -174,6 +176,7 @@
+ };
+ 
+ struct sun4i_dma_pchan {
++	bool				lcd_loop;
+ 	/* Register base of channel */
+ 	void __iomem			*base;
+ 	/* vchan currently being serviced */
+@@ -211,6 +214,8 @@
+ };
+ 
+ struct sun4i_dma_dev {
++	unsigned int			lcd_users;
++	bool				gate_was_on;
+ 	unsigned long *pchans_used;
+ 	struct dma_device		slave;
+ 	struct sun4i_dma_pchan		*pchans;
+@@ -328,6 +333,33 @@
+ 	return pchan;
+ }
+ 
++/* F1C200s UM 3.6.7.3: continuous mode requires auto gating off.
++ * The priority register is shared by all physical channels.
++ */
++static void SunivLcdClock(struct sun4i_dma_dev *priv,
++			  struct sun4i_dma_pchan *pchan, bool start)
++{
++	void __iomem *reg = priv->base + SUNIV_DMA_PTY_CFG_REG;
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	if (pchan->lcd_loop == start)
++		goto out;
++	pchan->lcd_loop = start;
++	if (start) {
++		if (priv->lcd_users++ == 0) {
++			val = readl(reg);
++			priv->gate_was_on = !(val & SUNIV_DMA_AUTO_GATE_DISABLE);
++			writel(val | SUNIV_DMA_AUTO_GATE_DISABLE, reg);
++		}
++	} else if (--priv->lcd_users == 0 && priv->gate_was_on) {
++		writel(readl(reg) & ~SUNIV_DMA_AUTO_GATE_DISABLE, reg);
++	}
++out:
++	spin_unlock_irqrestore(&priv->lock, flags);
++}
++
+ static void release_pchan(struct sun4i_dma_dev *priv,
+ 			  struct sun4i_dma_pchan *pchan)
+ {
+@@ -459,11 +491,19 @@
+ 	if (promise) {
+ 		vchan->contract = contract;
+ 		vchan->pchan = pchan;
+-		if (contract->auto_reload)
++		if (contract->auto_reload) {
++			SunivLcdClock(priv, pchan, true);
+ 			set_pchan_interrupt(priv, pchan, 0, 0);
+-		else
++		} else {
+ 			set_pchan_interrupt(priv, pchan, contract->is_cyclic, 1);
++		}
+ 		configure_pchan(pchan, promise);
++		if (contract->auto_reload)
++			dev_info(priv->slave.dev, "LCDC DDMA%u pty=%08x cfg=%08x len=%u\n",
++				 (unsigned int)(pchan - priv->pchans) - priv->cfg->ndma_nr_max_channels,
++				 readl(priv->base + SUNIV_DMA_PTY_CFG_REG),
++				 readl(pchan->base + SUN4I_DDMA_CFG_REG),
++				 readl(pchan->base + SUN4I_DDMA_BYTE_COUNT_REG));
+ 	}
+ 
+ 	return 0;
+@@ -781,8 +821,9 @@
+ 		    !len || len != period_len || len > 0x1000000 ||
+ 		    !IS_ALIGNED(buf | len, 4) ||
+ 		    sconfig->src_addr_width != DMA_SLAVE_BUSWIDTH_4_BYTES ||
+-		    sconfig->dst_addr_width != DMA_SLAVE_BUSWIDTH_2_BYTES ||
+-		    !IS_ALIGNED(sconfig->dst_addr, 2))
++		    sconfig->dst_addr_width != DMA_SLAVE_BUSWIDTH_4_BYTES ||
++		    sconfig->src_maxburst != 1 || sconfig->dst_maxburst != 1 ||
++		    !IS_ALIGNED(sconfig->dst_addr, 4))
+ 			return NULL;
+ 
+ 		contract = generate_dma_contract();
+@@ -1002,6 +1043,8 @@
+ 		else
+ 			writel(0, pchan->base + SUN4I_NDMA_CFG_REG);
+ 		set_pchan_interrupt(priv, pchan, 0, 0);
++		if (pchan->lcd_loop)
++			SunivLcdClock(priv, pchan, false);
+ 		release_pchan(priv, pchan);
+ 	}
+ 
+--- a/drivers/staging/shirogane/tcon-ddma.c
++++ b/drivers/staging/shirogane/tcon-ddma.c
+@@ -141,9 +141,10 @@
+ 	struct dma_async_tx_descriptor *tx;
+ 	struct dma_slave_config cfg = {
+ 		.direction = DMA_MEM_TO_DEV,
++		/* One 32-bit FIFO word carries two consecutive RGB565 pixels. */
+ 		.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES,
+-		.src_maxburst = 4,
+-		.dst_addr_width = DMA_SLAVE_BUSWIDTH_2_BYTES,
++		.src_maxburst = 1,
++		.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES,
+ 		.dst_maxburst = 1,
+ 		.dst_addr = port,
+ 	};
