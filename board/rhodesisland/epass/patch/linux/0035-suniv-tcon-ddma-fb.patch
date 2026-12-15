@@ -1,0 +1,380 @@
+--- a/drivers/staging/shirogane/Kconfig
++++ b/drivers/staging/shirogane/Kconfig
+@@ -29,4 +29,11 @@
+ 		module will be called cardkb.
+ 
+ 
++config SHIROGANE_TCON_DDMA
++	bool "suniv TCON0 RGB565 scanout via dedicated DMA"
++	depends on ARCH_SUNXI && FB=y && DMA_SUN4I=y && OF
++	help
++	  Single-buffer LCD test driver for the ePass laowu panel.
++	  Only binds to the dedicated TCON DDMA device tree compatible.
++
+ endif # SHIROGANE
+--- a/drivers/staging/shirogane/Makefile
++++ b/drivers/staging/shirogane/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_SHIROGANE_SIMPLE_ST7701_INIT)	+= st7701init.o
+ obj-$(CONFIG_SHIROGANE_KEYBOARD_CARDKB)	+= cardkb.o
++obj-$(CONFIG_SHIROGANE_TCON_DDMA)	+= tcon-ddma.o
+--- a/drivers/staging/shirogane/tcon-ddma.c
++++ b/drivers/staging/shirogane/tcon-ddma.c
+@@ -0,0 +1,356 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* ePass suniv RGB565 test path. TCON0 and DMAengine only, no DE. */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dmaengine.h>
++#include <linux/dma-mapping.h>
++#include <linux/fb.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++
++#define TCON_GCTL	0x000
++#define TCON_INT	0x004
++#define TCON0_CTL	0x040
++#define TCON0_DCLK	0x044
++#define TCON0_BASIC0	0x048
++#define TCON0_BASIC1	0x04c
++#define TCON0_BASIC2	0x050
++#define TCON0_BASIC3	0x054
++#define TCON0_HV	0x058
++#define TCON0_DATA	0x064
++#define TCON0_POL	0x088
++#define TCON0_TRI	0x08c
++#define TCON_DEBUG	0x0fc
++#define TCON_ENABLE	BIT(31)
++#define FIFO_RESET	BIT(21)
++#define SWAP_RB		BIT(23)
++#define DMA_RGB565	2
++#define DCLK_DIV	12
++
++struct LaowuLcd {
++	void __iomem *base;
++	struct clk *bus, *mod;
++	struct reset_control *rst;
++	struct dma_chan *chan;
++	struct device *dma_dev;
++	dma_cookie_t cookie;
++	dma_addr_t addr;
++	void *pixels;
++	u32 palette[16];
++	bool swap;
++};
++
++static int MapPixels(struct fb_info *info, struct vm_area_struct *vma)
++{
++	struct LaowuLcd *lcd = info->par;
++
++	return dma_mmap_wc(lcd->dma_dev, vma, lcd->pixels, lcd->addr,
++			   PAGE_ALIGN(info->screen_size));
++}
++
++/* The last open fb file can outlive unregister_framebuffer(). */
++static void FreePixels(struct fb_info *info)
++{
++	struct LaowuLcd *lcd = info->par;
++
++	if (lcd->pixels)
++		dma_free_wc(lcd->dma_dev, PAGE_ALIGN(info->screen_size),
++			    lcd->pixels, lcd->addr);
++	put_device(lcd->dma_dev);
++	framebuffer_release(info);
++}
++
++static const struct fb_ops LcdOps = {
++	.owner = THIS_MODULE,
++	.fb_mmap = MapPixels,
++	.fb_destroy = FreePixels,
++};
++
++static int ReadPanelMode(struct device *dev, struct fb_info *info)
++{
++	struct fb_var_screeninfo *v = &info->var;
++	struct device_node *seq;
++	u32 t[9];
++	int ret;
++
++	seq = of_parse_phandle(dev->of_node, "srgn,panel-init", 0);
++	if (!seq)
++		return -EINVAL;
++	/* U-Boot disables the init node after sending its ST7701 sequence.
++	 * Its timing property remains valid even when status is disabled.
++	 */
++	ret = of_property_read_u32_array(seq, "srgn,panel-timing", t, 9);
++	of_node_put(seq);
++	if (ret)
++		return ret;
++	if (t[0] != 24000 || t[1] != 360 || t[5] != 640 ||
++	    t[2] > 1023 || !t[3] || t[3] > 1023 || t[4] > 1023 ||
++	    t[6] > 1023 || !t[7] || t[7] > 1023 || t[8] > 1023)
++		return -EINVAL;
++
++	v->pixclock = KHZ2PICOS(t[0]);
++	v->xres = v->xres_virtual = t[1];
++	v->right_margin = t[2];
++	v->hsync_len = t[3];
++	v->left_margin = t[4];
++	v->yres = v->yres_virtual = t[5];
++	v->lower_margin = t[6];
++	v->vsync_len = t[7];
++	v->upper_margin = t[8];
++	v->bits_per_pixel = 16;
++	v->red = (struct fb_bitfield){ 11, 5, 0 };
++	v->green = (struct fb_bitfield){ 5, 6, 0 };
++	v->blue = (struct fb_bitfield){ 0, 5, 0 };
++	info->fix = (struct fb_fix_screeninfo){
++		.id = "suniv-ddma",
++		.type = FB_TYPE_PACKED_PIXELS,
++		.visual = FB_VISUAL_TRUECOLOR,
++		.line_length = v->xres * 2,
++		.smem_len = v->xres * v->yres * 2,
++		.accel = FB_ACCEL_NONE,
++	};
++	info->screen_size = info->fix.smem_len;
++	return 0;
++}
++
++static void DrawBars(struct fb_info *info)
++{
++	static const u16 colors[] = {
++		0xffff, 0xffe0, 0x07ff, 0x07e0, 0xf81f, 0xf800, 0x001f, 0x0000
++	};
++	struct LaowuLcd *lcd = info->par;
++	u16 *dst = lcd->pixels;
++	unsigned int x, y;
++
++	for (y = 0; y < info->var.yres; y++)
++		for (x = 0; x < info->var.xres; x++)
++			*dst++ = y < 4 ? 0xf800 : y >= info->var.yres - 4 ?
++				 0x001f : colors[x * ARRAY_SIZE(colors) / info->var.xres];
++	wmb();
++}
++
++static int StartScanout(struct fb_info *info, resource_size_t port)
++{
++	struct LaowuLcd *lcd = info->par;
++	struct fb_var_screeninfo *v = &info->var;
++	struct dma_async_tx_descriptor *tx;
++	struct dma_slave_config cfg = {
++		.direction = DMA_MEM_TO_DEV,
++		.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES,
++		.src_maxburst = 4,
++		.dst_addr_width = DMA_SLAVE_BUSWIDTH_2_BYTES,
++		.dst_maxburst = 1,
++		.dst_addr = port,
++	};
++	void __iomem *base = lcd->base;
++	u32 hbp = v->hsync_len + v->left_margin;
++	u32 vbp = v->vsync_len + v->upper_margin;
++	u32 ht = v->xres + v->right_margin + hbp;
++	u32 vt = v->yres + v->lower_margin + vbp;
++	u32 ctl = DMA_RGB565 | (min(vt - v->yres, 30U) << 4);
++	int ret;
++
++	if (lcd->swap)
++		ctl |= SWAP_RB;
++	ret = dmaengine_slave_config(lcd->chan, &cfg);
++	if (ret)
++		return ret;
++	tx = dmaengine_prep_dma_cyclic(lcd->chan, lcd->addr,
++			info->screen_size, info->screen_size,
++			DMA_MEM_TO_DEV, DMA_CTRL_ACK);
++	if (!tx)
++		return -EINVAL;
++	lcd->cookie = dmaengine_submit(tx);
++	ret = dma_submit_error(lcd->cookie);
++	if (ret)
++		return ret;
++
++	writel(0, base + TCON_GCTL);
++	writel(0, base + TCON_INT);
++	writel(~0U, base + TCON0_TRI);
++	writel(BIT(31) | DCLK_DIV, base + TCON0_DCLK);
++	writel(((v->xres - 1) << 16) | (v->yres - 1), base + TCON0_BASIC0);
++	writel(((ht - 1) << 16) | (hbp - 1), base + TCON0_BASIC1);
++	writel(((vt * 2) << 16) | (vbp - 1), base + TCON0_BASIC2);
++	writel(((v->hsync_len - 1) << 16) | (v->vsync_len - 1),
++	       base + TCON0_BASIC3);
++	writel(0, base + TCON0_HV);
++	writel(0, base + TCON0_POL);
++	writel(ctl | FIFO_RESET, base + TCON0_CTL);
++	readl(base + TCON0_CTL);
++	udelay(1);
++	writel(ctl, base + TCON0_CTL);
++	dma_async_issue_pending(lcd->chan);
++	writel(ctl | TCON_ENABLE, base + TCON0_CTL);
++	writel(0, base + TCON0_TRI);
++	writel(TCON_ENABLE, base + TCON_GCTL);
++	return 0;
++}
++
++static ssize_t ScanoutStatus(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct fb_info *info = dev_get_drvdata(dev);
++	struct LaowuLcd *lcd = info->par;
++	struct dma_tx_state state = {};
++	enum dma_status status;
++	u32 debug = readl(lcd->base + TCON_DEBUG);
++
++	status = dmaengine_tx_status(lcd->chan, lcd->cookie, &state);
++	return scnprintf(buf, PAGE_SIZE,
++			 "ctl=%08x dclk=%lu line=%u underflow=%u dma=%d residue=%u\n",
++			 readl(lcd->base + TCON0_CTL),
++			 clk_get_rate(lcd->mod) / DCLK_DIV,
++			 (debug >> 16) & 1023, debug >> 31, status, state.residue);
++}
++static DEVICE_ATTR(scanout, 0444, ScanoutStatus, NULL);
++
++static void StopScanout(struct LaowuLcd *lcd)
++{
++	writel(~0U, lcd->base + TCON0_TRI);
++	writel(0, lcd->base + TCON_GCTL);
++	writel(0, lcd->base + TCON0_CTL);
++	dmaengine_terminate_sync(lcd->chan);
++	writel(0, lcd->base + TCON0_DCLK);
++}
++
++static int LcdProbe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct resource *res;
++	struct fb_info *info;
++	struct LaowuLcd *lcd;
++	int ret;
++
++	info = framebuffer_alloc(sizeof(*lcd), dev);
++	if (!info)
++		return -ENOMEM;
++	lcd = info->par;
++	ret = ReadPanelMode(dev, info);
++	if (ret)
++		goto free;
++	lcd->swap = of_property_read_bool(dev->of_node, "srgn,swap-b-r");
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	lcd->base = devm_ioremap_resource(dev, res);
++	if (IS_ERR(lcd->base)) {
++		ret = PTR_ERR(lcd->base);
++		goto free;
++	}
++	lcd->bus = devm_clk_get(dev, "ahb");
++	lcd->mod = devm_clk_get(dev, "tcon-ch0");
++	lcd->rst = devm_reset_control_get_exclusive(dev, "lcd");
++	if (IS_ERR(lcd->bus) || IS_ERR(lcd->mod) || IS_ERR(lcd->rst)) {
++		ret = IS_ERR(lcd->bus) ? PTR_ERR(lcd->bus) :
++		      IS_ERR(lcd->mod) ? PTR_ERR(lcd->mod) : PTR_ERR(lcd->rst);
++		goto free;
++	}
++	lcd->chan = dma_request_chan(dev, "lcd");
++	if (IS_ERR(lcd->chan)) {
++		ret = PTR_ERR(lcd->chan);
++		goto free;
++	}
++
++	lcd->dma_dev = get_device(lcd->chan->device->dev);
++	lcd->pixels = dma_alloc_wc(lcd->dma_dev, PAGE_ALIGN(info->screen_size),
++				   &lcd->addr, GFP_KERNEL);
++	if (!lcd->pixels) {
++		ret = -ENOMEM;
++		goto release;
++	}
++	info->screen_buffer = lcd->pixels;
++	info->fix.smem_start = lcd->addr;
++	info->pseudo_palette = lcd->palette;
++	info->fbops = &LcdOps;
++	info->flags = FBINFO_DEFAULT;
++	DrawBars(info);
++
++	ret = clk_set_rate(lcd->mod, 24000000UL * DCLK_DIV);
++	if (ret)
++		goto release;
++	ret = clk_prepare_enable(lcd->bus);
++	if (ret)
++		goto release;
++	ret = clk_prepare_enable(lcd->mod);
++	if (ret)
++		goto bus;
++	if (clk_get_rate(lcd->mod) != 24000000UL * DCLK_DIV) {
++		ret = -ERANGE;
++		goto mod;
++	}
++	ret = reset_control_reset(lcd->rst);
++	if (ret)
++		goto mod;
++
++	/* DRQ 2 selects LCDC. Use its data port as the fixed I/O address;
++	 * the manual does not specify a separate address for the RGB FIFO.
++	 */
++	ret = StartScanout(info, res->start + TCON0_DATA);
++	if (ret)
++		goto reset;
++	platform_set_drvdata(pdev, info);
++	ret = register_framebuffer(info);
++	if (ret)
++		goto stop;
++	if (device_create_file(dev, &dev_attr_scanout))
++		dev_warn(dev, "scanout diagnostics unavailable\n");
++	dev_info(dev, "fb%d RGB565 DDMA %ux%u, %u bytes, ctl=%08x\n",
++		 info->node, info->var.xres, info->var.yres,
++		 info->fix.smem_len, readl(lcd->base + TCON0_CTL));
++	return 0;
++stop:
++	StopScanout(lcd);
++reset:
++	reset_control_assert(lcd->rst);
++mod:
++	clk_disable_unprepare(lcd->mod);
++bus:
++	clk_disable_unprepare(lcd->bus);
++release:
++	dma_release_channel(lcd->chan);
++free:
++	if (ret != -EPROBE_DEFER)
++		dev_err(dev, "LCD DDMA setup failed: %d\n", ret);
++	FreePixels(info);
++	return ret;
++}
++
++static int LcdRemove(struct platform_device *pdev)
++{
++	struct fb_info *info = platform_get_drvdata(pdev);
++	struct LaowuLcd *lcd = info->par;
++
++	device_remove_file(&pdev->dev, &dev_attr_scanout);
++	StopScanout(lcd);
++	reset_control_assert(lcd->rst);
++	clk_disable_unprepare(lcd->mod);
++	clk_disable_unprepare(lcd->bus);
++	dma_release_channel(lcd->chan);
++	unregister_framebuffer(info);
++	return 0;
++}
++
++static void LcdShutdown(struct platform_device *pdev)
++{
++	struct fb_info *info = platform_get_drvdata(pdev);
++
++	StopScanout(info->par);
++}
++
++static const struct of_device_id LcdMatch[] = {
++	{ .compatible = "srgn,suniv-laowu-ddma" },
++	{}
++};
++
++static struct platform_driver LcdDriver = {
++	.probe = LcdProbe,
++	.remove = LcdRemove,
++	.shutdown = LcdShutdown,
++	.driver = {
++		.name = "suniv-lcd-ddma",
++		.of_match_table = LcdMatch,
++	},
++};
++builtin_platform_driver(LcdDriver);
