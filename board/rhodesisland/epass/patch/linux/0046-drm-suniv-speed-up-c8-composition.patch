@@ -1,0 +1,123 @@
+--- a/drivers/gpu/drm/sun4i/suniv_compose.c
++++ b/drivers/gpu/drm/sun4i/suniv_compose.c
+@@ -67,6 +67,55 @@
+ 	return 0;
+ }
+ 
++static inline u16 LaowuRgb565(u32 rgb)
++{
++	return ((rgb >> 8) & 0xf800) | ((rgb >> 5) & 0x7e0) | ((rgb >> 3) & 31);
++}
++
++/* Reuse the private snapshot. Keep the original alpha for layers with
++ * different global opacity and encode every transparent entry as zero.
++ */
++static void LaowuPackC8(u32 *pal)
++{
++	unsigned int i;
++
++	for (i = 0; i < 256; i++) {
++		u32 rgb = pal[i], alpha = rgb >> 24;
++
++		pal[i] = alpha ? (alpha << 16) | LaowuRgb565(rgb) : 0;
++	}
++}
++
++static inline void LaowuC8Pixel(u16 *dst, u32 color)
++{
++	if (color)
++		*dst = LaowuMix(*dst, (u16)color, color >> 16);
++}
++
++/* Consecutive indices, full plane opacity. Read the WC buffer in aligned
++ * words, without going past either edge of a clipped source span.
++ */
++static void LaowuC8Row(u16 *dst, const u8 *src, int count, const u32 *pal)
++{
++	bool transparent_zero = !pal[0];
++
++	while (count && !IS_ALIGNED((unsigned long)src, 4)) {
++		LaowuC8Pixel(dst++, pal[*src++]);
++		count--;
++	}
++	for (; count >= 4; count -= 4, src += 4, dst += 4) {
++		u32 indices = le32_to_cpup((const __le32 *)src);
++		int i;
++
++		if (!indices && transparent_zero)
++			continue;
++		for (i = 0; i < 4; i++, indices >>= 8)
++			LaowuC8Pixel(dst + i, pal[indices & 255]);
++	}
++	while (count--)
++		LaowuC8Pixel(dst++, pal[*src++]);
++}
++
+ static void LaowuRow(const struct LaowuPlane *p, int y, u16 *row, const u32 *pal)
+ {
+ 	const struct drm_plane_state *s = p->s;
+@@ -83,6 +132,10 @@
+ 		memcpy(row + p->left, line + (pos >> 16) * 2, (p->right - p->left) * 2);
+ 		return;
+ 	}
++	if (fmt == DRM_FORMAT_C8 && opacity == 255 && p->step_x == 65536) {
++		LaowuC8Row(row + p->left, line + (pos >> 16), p->right - p->left, pal);
++		return;
++	}
+ 	for (x = p->left; x < p->right; x++, pos += p->step_x) {
+ 		unsigned int sx = pos >> 16, alpha = opacity;
+ 		u32 rgb;
+@@ -105,21 +158,26 @@
+ 				continue;
+ 			src = ((src & 0x7fe0) << 1) | ((src >> 4) & 32) | (src & 31);
+ 			break;
++		case DRM_FORMAT_C8:
++			rgb = pal[line[sx]];
++			if (!rgb)
++				continue;
++			src = (u16)rgb;
++			alpha = ((rgb >> 16) * (opacity + 1)) >> 8;
++			break;
+ 		default:
+-			if (fmt == DRM_FORMAT_C8)
+-				rgb = pal[line[sx]];
+-			else if (fmt == DRM_FORMAT_RGB888) {
++			if (fmt == DRM_FORMAT_RGB888) {
+ 				const u8 *v = line + sx * 3;
+ 
+ 				rgb = v[0] | (v[1] << 8) | (v[2] << 16);
+ 			} else
+ 				rgb = get_unaligned_le32(line + sx * 4);
+-			if (fmt == DRM_FORMAT_C8 || fmt == DRM_FORMAT_ARGB8888) {
++			if (fmt == DRM_FORMAT_ARGB8888) {
+ 				if (!(rgb >> 24))
+ 					continue;
+ 				alpha = ((rgb >> 24) * (opacity + 1)) >> 8;
+ 			}
+-			src = ((rgb >> 8) & 0xf800) | ((rgb >> 5) & 0x7e0) | ((rgb >> 3) & 31);
++			src = LaowuRgb565(rgb);
+ 		}
+ 		row[x] = LaowuMix(row[x], src, alpha);
+ 	}
+@@ -131,7 +189,7 @@
+ 	struct LaowuPlane layers[4] = {};
+ 	struct drm_plane *plane;
+ 	int i, j, y;
+-	bool video_used = false;
++	bool video_used = false, palette_loaded = false;
+ 
+ 	LaowuFeBegin(tcon->scaler);
+ 
+@@ -159,8 +217,11 @@
+ 				continue;
+ 			}
+ 		}
+-		if (fb->format->format == DRM_FORMAT_C8)
++		if (fb->format->format == DRM_FORMAT_C8 && !palette_loaded) {
+ 			LaowuPalette(tcon->lcd_palette);
++			LaowuPackC8(tcon->lcd_palette);
++			palette_loaded = true;
++		}
+ 		for (i = 0; i < fb->format->num_planes; i++) {
+ 			struct drm_gem_cma_object *o = drm_fb_cma_get_gem_obj(fb, i);
+ 
