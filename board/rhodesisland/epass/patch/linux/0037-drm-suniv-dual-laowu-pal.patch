@@ -1,0 +1,736 @@
+--- a/drivers/gpu/drm/sun4i/Makefile
++++ b/drivers/gpu/drm/sun4i/Makefile
+@@ -39,3 +39,4 @@
+ obj-$(CONFIG_DRM_SUN8I_DW_HDMI)	+= sun8i-drm-hdmi.o
+ obj-$(CONFIG_DRM_SUN8I_MIXER)	+= sun8i-mixer.o
+ obj-$(CONFIG_DRM_SUN8I_TCON_TOP) += sun8i_tcon_top.o
++sun4i-tcon-$(CONFIG_SHIROGANE_TCON_DDMA) += suniv_compose.o
+--- a/drivers/gpu/drm/sun4i/sun4i_backend.c
++++ b/drivers/gpu/drm/sun4i/sun4i_backend.c
+@@ -29,6 +29,7 @@
+ #include "sun4i_layer.h"
+ #include "sun4i_panic.h"
+ #include "sunxi_engine.h"
++#include "suniv_dual.h"
+ 
+ #include <linux/delay.h>
+ #include <linux/kobject.h>
+@@ -1403,6 +1404,39 @@
+ static struct debe_palette debe_pal;
+ static DEFINE_MUTEX(debe_pal_lock);
+ 
++#ifdef LAOWU_DUAL
++void LaowuPalette(u32 *colors)
++{
++	mutex_lock(&debe_pal_lock);
++	memcpy(colors, debe_pal.shadow, sizeof(debe_pal.shadow));
++	mutex_unlock(&debe_pal_lock);
++}
++
++void LaowuPalLayer(struct sunxi_engine *engine, struct fb_info *info)
++{
++	struct regmap *regs = engine->regs;
++	u32 addr;
++
++	if (!info) {
++		regmap_write(regs, SUN4I_BACKEND_MODCTL_REG, 0);
++		sun4i_backend_commit(engine);
++		return;
++	}
++	addr = info->fix.smem_start;
++	regmap_write(regs, SUN4I_BACKEND_DISSIZE_REG, SUN4I_BACKEND_DISSIZE(720, 576));
++	regmap_write(regs, SUN4I_BACKEND_LAYSIZE_REG(0), SUN4I_BACKEND_LAYSIZE(720, 576));
++	regmap_write(regs, SUN4I_BACKEND_LAYLINEWIDTH_REG(0), info->fix.line_length * 8);
++	regmap_write(regs, SUN4I_BACKEND_LAYFB_L32ADD_REG(0), addr << 3);
++	regmap_write(regs, SUN4I_BACKEND_LAYFB_H4ADD_REG, addr >> 29);
++	regmap_write(regs, SUN4I_BACKEND_ATTCTL_REG1(0), SUN4I_BACKEND_LAY_FBFMT_RGB565);
++	regmap_write(regs, SUN4I_BACKEND_MODCTL_REG,
++		     SUN4I_BACKEND_MODCTL_DEBE_EN | SUN4I_BACKEND_MODCTL_START_CTL |
++		     SUN4I_BACKEND_MODCTL_ITLMOD_EN | SUN4I_BACKEND_MODCTL_LAY_EN(0));
++	sun4i_backend_apply_color_correction(engine);
++	sun4i_backend_commit(engine);
++}
++#endif
++
+ static ssize_t debe_palette_read(struct file *file, struct kobject *kobj,
+ 				 struct bin_attribute *attr, char *buf,
+ 				 loff_t off, size_t count)
+@@ -1432,6 +1466,10 @@
+ 	}
+ 
+ 	memcpy(debe_pal.shadow + off, buf, count);
++	if (backend->dual) {
++		mutex_unlock(&debe_pal_lock);
++		return count;
++	}
+ 	for (i = 0; i < count; i += 4)
+ 		regmap_write(backend->engine.regs,
+ 			     SUN4I_BACKEND_LAY_PALETTE_OFF + off + i,
+@@ -1518,6 +1556,9 @@
+ 	spin_lock_init(&backend->frontend_lock);
+ 	live_scanout = of_property_read_bool(dev->of_node,
+ 					     "srgn,live-scanout");
++#ifdef LAOWU_DUAL
++	backend->dual = of_property_read_bool(dev->of_node, "srgn,dual-display");
++#endif
+ 	backend->yflip = of_property_read_bool(dev->of_node,
+ 					       "srgn,scanout-yflip");
+ 
+@@ -1612,7 +1653,8 @@
+ 	list_add_tail(&backend->engine.list, &drv->engine_list);
+ 
+ 	/* Raw MMIO base for the panic screen: regmap is not panic-safe */
+-	srgn_panic_init(dev, drm->dev, backend, regs);
++	if (!backend->dual)
++		srgn_panic_init(dev, drm->dev, backend, regs);
+ 
+ 	quirks = of_device_get_match_data(dev);
+ 	if (!live_scanout) {
+@@ -1664,7 +1706,8 @@
+ 		srgn_splash_handover_init(dev, backend);
+ 	}
+ 
+-	battery_hwc_init(dev, backend);
++	if (!backend->dual)
++		battery_hwc_init(dev, backend);
+ 	debe_palette_init(dev, backend);
+ 
+ 	backend->quirks = quirks;
+--- a/drivers/gpu/drm/sun4i/sun4i_crtc.c
++++ b/drivers/gpu/drm/sun4i/sun4i_crtc.c
+@@ -26,6 +26,7 @@
+ #include "sun4i_crtc.h"
+ #include "sun4i_drv.h"
+ #include "sunxi_engine.h"
++#include "suniv_dual.h"
+ #include "sun4i_tcon.h"
+ 
+ /*
+@@ -51,6 +52,10 @@
+ 	struct sunxi_engine *engine = scrtc->engine;
+ 	int ret = 0;
+ 
++#ifdef LAOWU_DUAL
++	if (scrtc->tcon->lcd)
++		return LaowuCheck(state);
++#endif
+ 	if (engine && engine->ops && engine->ops->atomic_check)
+ 		ret = engine->ops->atomic_check(engine, state);
+ 
+@@ -65,6 +70,9 @@
+ 	struct sunxi_engine *engine = scrtc->engine;
+ 	unsigned long flags;
+ 
++	if (scrtc->tcon->lcd)
++		return; /* arm the event in flush after the CPU has finished */
++
+ 	if (crtc->state->event) {
+ 		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
+ 
+@@ -86,7 +94,12 @@
+ 
+ 	DRM_DEBUG_DRIVER("Committing plane changes\n");
+ 
+-	sunxi_engine_commit(scrtc->engine);
++#ifdef LAOWU_DUAL
++	if (scrtc->tcon->lcd)
++		LaowuCompose(crtc, scrtc->tcon->lcd);
++	else
++#endif
++		sunxi_engine_commit(scrtc->engine);
+ 
+ 	if (event) {
+ 		crtc->state->event = NULL;
+@@ -110,7 +123,8 @@
+ 
+ 	drm_crtc_vblank_off(crtc);
+ 
+-	sun4i_tcon_set_status(scrtc->tcon, encoder, false);
++	if (!scrtc->tcon->lcd)
++		sun4i_tcon_set_status(scrtc->tcon, encoder, false);
+ 
+ 	if (crtc->state->event && !crtc->state->active) {
+ 		spin_lock_irq(&crtc->dev->event_lock);
+@@ -129,7 +143,8 @@
+ 
+ 	DRM_DEBUG_DRIVER("Enabling the CRTC\n");
+ 
+-	sun4i_tcon_set_status(scrtc->tcon, encoder, true);
++	if (!scrtc->tcon->lcd)
++		sun4i_tcon_set_status(scrtc->tcon, encoder, true);
+ 
+ 	drm_crtc_vblank_on(crtc);
+ }
+@@ -140,7 +155,8 @@
+ 	struct drm_encoder *encoder = sun4i_crtc_get_encoder(crtc);
+ 	struct sun4i_crtc *scrtc = drm_crtc_to_sun4i_crtc(crtc);
+ 
+-	sun4i_tcon_mode_set(scrtc->tcon, encoder, mode);
++	if (!scrtc->tcon->lcd)
++		sun4i_tcon_mode_set(scrtc->tcon, encoder, mode);
+ }
+ 
+ static const struct drm_crtc_helper_funcs sun4i_crtc_helper_funcs = {
+--- a/drivers/gpu/drm/sun4i/sun4i_layer.c
++++ b/drivers/gpu/drm/sun4i/sun4i_layer.c
+@@ -69,6 +69,9 @@
+ 	struct sun4i_layer *layer = plane_to_sun4i_layer(plane);
+ 	struct sun4i_backend *backend = layer->backend;
+ 
++	if (backend->dual)
++		return;
++
+ 	sun4i_backend_layer_enable(backend, layer->id, false);
+ 
+ 	if (layer_state->uses_frontend) {
+@@ -88,6 +91,9 @@
+ 	struct sun4i_backend *backend = layer->backend;
+ 	struct sun4i_frontend *frontend = backend->frontend;
+ 
++	if (backend->dual)
++		return;
++
+ 	sun4i_backend_cleanup_layer(backend, layer->id);
+ 
+ 	if (layer_state->uses_frontend) {
+@@ -137,6 +143,11 @@
+ 	.format_mod_supported	= sun4i_layer_format_mod_supported,
+ };
+ 
++static const uint32_t LaowuFormats[] = {
++	DRM_FORMAT_RGB565, DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888,
++	DRM_FORMAT_ARGB1555, DRM_FORMAT_RGB888, DRM_FORMAT_C8, DRM_FORMAT_NV12,
++};
++
+ static const uint32_t sun4i_layer_formats[] = {
+ 	DRM_FORMAT_ARGB8888,
+ 	DRM_FORMAT_ARGB4444,
+@@ -210,6 +221,11 @@
+ 		modifiers = NULL;
+ 	}
+ 
++	if (backend->dual) {
++		formats = LaowuFormats;
++		formats_len = ARRAY_SIZE(LaowuFormats);
++	}
++
+ 	/* possible crtcs are set later */
+ 	ret = drm_universal_plane_init(drm, &layer->plane, 0,
+ 				       &sun4i_backend_layer_funcs,
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -37,6 +37,9 @@
+ #include "sun6i_mipi_dsi.h"
+ #include "sun8i_tcon_top.h"
+ #include "sunxi_engine.h"
++#include "suniv_dual.h"
++#include "sun4i_backend.h"
++#include <linux/suniv-ddma.h>
+ 
+ static int swap_b_r = 0;
+ 
+@@ -209,7 +212,7 @@
+ 		SUN4I_TCON_GINT0_TCON0_TRI_FINISH_ENABLE;
+ 
+ 	if (enable)
+-		val = mask;
++		val = tcon->lcd ? SUN4I_TCON_GINT0_VBLANK_ENABLE(0) : mask;
+ 
+ 	regmap_update_bits(tcon->regs, SUN4I_TCON_GINT0_REG, mask, val);
+ }
+@@ -700,6 +703,9 @@
+ 		regmap_write(tcon->regs, SUN4I_TCON1_IO_POL_REG, val);
+ 	}
+ 
++	if (tcon->lcd)
++		return; /* pins remain on RGB, TVE is internal */
++
+ 	/* Map output pins to channel 1 */
+ 	regmap_update_bits(tcon->regs, SUN4I_TCON_GCTL_REG,
+ 			   SUN4I_TCON_GCTL_IOMAP_MASK,
+@@ -856,6 +862,7 @@
+ 	if (IS_ERR(regs))
+ 		return PTR_ERR(regs);
+ 
++	tcon->base = regs;
+ 	tcon->regs = devm_regmap_init_mmio(dev, regs,
+ 					   &sun4i_tcon_regmap_config);
+ 	if (IS_ERR(tcon->regs)) {
+@@ -1118,6 +1125,86 @@
+ 	return sun4i_tcon_find_engine_traverse(drv, node, 0);
+ }
+ 
++#ifdef LAOWU_DUAL
++static int LaowuDualStart(struct sun4i_tcon *tcon, struct sunxi_engine *engine)
++{
++	struct drm_display_mode mode = {};
++	struct device *dev = tcon->dev;
++	int ret;
++
++	if (!engine_to_sun4i_backend(engine)->dual)
++		return -EINVAL;
++	tcon->tv_parent = devm_clk_get(dev, "tv-2x");
++	if (IS_ERR(tcon->tv_parent))
++		return PTR_ERR(tcon->tv_parent);
++	ret = clk_set_rate_exclusive(tcon->sclk0, 216000000);
++	if (ret)
++		return ret;
++	ret = clk_set_rate_exclusive(tcon->tv_parent, 27000000);
++	if (ret)
++		goto pll;
++	ret = LaowuStart(to_platform_device(dev), tcon->base, &tcon->lcd);
++	if (ret)
++		goto parent;
++	ret = clk_prepare_enable(tcon->dclk);
++	if (ret)
++		goto lcd;
++	ret = LaowuPalInit(tcon, &mode);
++	if (ret)
++		goto dot;
++	sun4i_tcon1_mode_set(tcon, &mode);
++	if (clk_get_rate(tcon->tv_parent) != 27000000 ||
++	    clk_get_rate(tcon->sclk1) != 13500000 ||
++	    (readl(tcon->base + SUN4I_TCON0_DCLK_REG) & 127) != 9) {
++		ret = -ERANGE;
++		goto encoder;
++	}
++	ret = clk_prepare_enable(tcon->sclk1);
++	if (ret)
++		goto encoder;
++	tcon->tv = LaowuTvBuffer(tcon->drm->dev);
++	if (IS_ERR(tcon->tv)) {
++		ret = PTR_ERR(tcon->tv);
++		goto tvclk;
++	}
++	LaowuPalLayer(engine, tcon->tv);
++	regmap_update_bits(tcon->regs, SUN4I_TCON1_CTL_REG,
++			   SUN4I_TCON1_CTL_SRC_SEL_MASK | SUN4I_TCON1_CTL_TCON_ENABLE,
++			   SUN4I_TCON1_CTL_TCON_ENABLE);
++	LaowuPalEnable(tcon, true);
++	dev_info(dev, "dual LCD fb%d 24 MHz DDMA, TV fb%d PAL 13.5 MHz DEBE\n",
++		 tcon->lcd->node, tcon->tv->node);
++	return 0;
++tvclk:
++	clk_disable_unprepare(tcon->sclk1);
++encoder:
++	LaowuPalEnable(tcon, false);
++dot:
++	clk_disable_unprepare(tcon->dclk);
++lcd:
++	LaowuStop(tcon->lcd);
++parent:
++	clk_rate_exclusive_put(tcon->tv_parent);
++pll:
++	clk_rate_exclusive_put(tcon->sclk0);
++	return ret;
++}
++
++static void LaowuDualStop(struct sun4i_tcon *tcon)
++{
++	LaowuPalEnable(tcon, false);
++	regmap_update_bits(tcon->regs, SUN4I_TCON1_CTL_REG,
++			   SUN4I_TCON1_CTL_TCON_ENABLE, 0);
++	LaowuPalLayer(tcon->crtc->engine, NULL);
++	clk_disable_unprepare(tcon->sclk1);
++	clk_disable_unprepare(tcon->dclk);
++	LaowuStop(tcon->lcd);
++	unregister_framebuffer(tcon->tv);
++	clk_rate_exclusive_put(tcon->tv_parent);
++	clk_rate_exclusive_put(tcon->sclk0);
++}
++#endif
++
+ static int sun4i_tcon_bind(struct device *dev, struct device *master,
+ 			   void *data)
+ {
+@@ -1319,6 +1406,15 @@
+ 				   tcon->id);
+ 	}
+ 
++#ifdef LAOWU_DUAL
++	if (of_property_read_bool(dev->of_node, "srgn,dual-display")) {
++		ret = LaowuDualStart(tcon, engine);
++		if (ret) {
++			dev_err(dev, "dual display setup failed: %d\n", ret);
++			goto err_free_dotclock;
++		}
++	}
++#endif
+ 	list_add_tail(&tcon->list, &drv->tcon_list);
+ 
+ 	return 0;
+@@ -1338,6 +1434,10 @@
+ {
+ 	struct sun4i_tcon *tcon = dev_get_drvdata(dev);
+ 
++#ifdef LAOWU_DUAL
++	if (tcon->lcd)
++		LaowuDualStop(tcon);
++#endif
+ 	list_del(&tcon->list);
+ 	if (tcon->quirks->has_channel_0)
+ 		sun4i_dclk_free(tcon);
+--- a/drivers/gpu/drm/sun4i/sun4i_tv.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tv.c
+@@ -24,6 +24,8 @@
+ #include "sun4i_crtc.h"
+ #include "sun4i_drv.h"
+ #include "sunxi_engine.h"
++#include "suniv_dual.h"
++#include "sun4i_tcon.h"
+ 
+ #define SUN4I_TVE_EN_REG		0x000
+ #define SUN4I_TVE_EN_DAC_MAP_MASK		GENMASK(19, 4)
+@@ -697,6 +699,67 @@
+ 	.suniv_dac = true,
+ };
+ 
++#ifdef LAOWU_DUAL
++/* Reuse the suniv DAC settings without exposing a second DRM connector. */
++int LaowuPalInit(struct sun4i_tcon *tcon, struct drm_display_mode *mode)
++{
++	struct device *dev = tcon->dev;
++	struct device_node *np;
++	struct resource res;
++	struct sun4i_tv *tv;
++	void __iomem *regs;
++	int ret;
++
++	np = of_parse_phandle(dev->of_node, "srgn,tv-encoder", 0);
++	if (!np)
++		return -EINVAL;
++	ret = of_address_to_resource(np, 0, &res);
++	of_node_put(np);
++	if (ret)
++		return ret;
++	regs = devm_ioremap_resource(dev, &res);
++	if (IS_ERR(regs))
++		return PTR_ERR(regs);
++	tv = devm_kzalloc(dev, sizeof(*tv), GFP_KERNEL);
++	if (!tv)
++		return -ENOMEM;
++	tv->regs = devm_regmap_init_mmio(dev, regs, &sun4i_tv_regmap_config);
++	if (IS_ERR(tv->regs))
++		return PTR_ERR(tv->regs);
++	tcon->tv_regs = tv->regs;
++	tcon->tv_bus = devm_clk_get(dev, "tv-bus");
++	if (IS_ERR(tcon->tv_bus))
++		return PTR_ERR(tcon->tv_bus);
++	tcon->tv_reset = devm_reset_control_get_exclusive(dev, "tv");
++	if (IS_ERR(tcon->tv_reset))
++		return PTR_ERR(tcon->tv_reset);
++	ret = clk_prepare_enable(tcon->tv_bus);
++	if (ret)
++		return ret;
++	ret = reset_control_deassert(tcon->tv_reset);
++	if (ret) {
++		clk_disable_unprepare(tcon->tv_bus);
++		return ret;
++	}
++	tv->quirks = &suniv_f1c100s_tv_quirks;
++	strscpy(mode->name, "PAL", sizeof(mode->name));
++	sun4i_tv_mode_to_drm_mode(sun4i_tv_find_tv_by_mode(mode), mode);
++	drm_mode_set_crtcinfo(mode, CRTC_INTERLACE_HALVE_V);
++	sun4i_tv_mode_set(&tv->encoder, mode, mode);
++	return 0;
++}
++
++void LaowuPalEnable(struct sun4i_tcon *tcon, bool on)
++{
++	regmap_update_bits(tcon->tv_regs, SUN4I_TVE_EN_REG,
++			   SUN4I_TVE_EN_ENABLE, on ? SUN4I_TVE_EN_ENABLE : 0);
++	if (!on) {
++		reset_control_assert(tcon->tv_reset);
++		clk_disable_unprepare(tcon->tv_bus);
++	}
++}
++#endif
++
+ static const struct of_device_id sun4i_tv_of_table[] = {
+ 	{
+ 		.compatible = "allwinner,suniv-f1c100s-tv-encoder",
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.h
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+@@ -238,6 +238,13 @@
+ };
+ 
+ struct sun4i_tcon {
++	void __iomem			*base;
++	struct fb_info			*lcd, *tv;
++	u32 lcd_palette[256];
++	u16 lcd_row[360];
++	struct regmap			*tv_regs;
++	struct clk			*tv_bus, *tv_parent;
++	struct reset_control		*tv_reset;
+ 	struct device			*dev;
+ 	struct drm_device		*drm;
+ 	struct regmap			*regs;
+--- a/drivers/gpu/drm/sun4i/sun4i_backend.h
++++ b/drivers/gpu/drm/sun4i/sun4i_backend.h
+@@ -177,6 +177,7 @@
+ #define SUN4I_BACKEND_NUM_YUV_PLANES		1
+ 
+ struct sun4i_backend {
++	bool dual;
+ 	struct sunxi_engine	engine;
+ 	struct sun4i_frontend	*frontend;
+ 
+--- a/drivers/gpu/drm/sun4i/suniv_dual.h
++++ b/drivers/gpu/drm/sun4i/suniv_dual.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SUNIV_DUAL_H
++#define SUNIV_DUAL_H
++#include <linux/fb.h>
++struct sun4i_tcon;
++struct sunxi_engine;
++struct drm_display_mode;
++struct drm_crtc;
++struct drm_crtc_state;
++
++#if IS_ENABLED(CONFIG_SHIROGANE_TCON_DDMA) && IS_BUILTIN(CONFIG_DRM_SUN4I_BACKEND)
++#define LAOWU_DUAL
++int LaowuPalInit(struct sun4i_tcon *tcon, struct drm_display_mode *mode);
++void LaowuPalEnable(struct sun4i_tcon *tcon, bool on);
++void LaowuPalLayer(struct sunxi_engine *engine, struct fb_info *info);
++void LaowuPalette(u32 *colors);
++int LaowuCheck(struct drm_crtc_state *state);
++void LaowuCompose(struct drm_crtc *crtc, struct fb_info *lcd);
++#endif
++#endif
+--- a/drivers/gpu/drm/sun4i/suniv_pixels.h
++++ b/drivers/gpu/drm/sun4i/suniv_pixels.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SUNIV_PIXELS_H
++#define SUNIV_PIXELS_H
++
++/* MB32 stores 32 bytes by 32 rows per tile, also for interleaved UV. */
++static inline u32 LaowuOffset(u32 x, u32 y, u32 pitch, bool tiled)
++{
++	if (!tiled)
++		return y * pitch + x;
++	return (y & ~31U) * pitch + (x & ~31U) * 32 +
++	       (y & 31) * 32 + (x & 31);
++}
++
++static inline u32 LaowuClamp(int x)
++{
++	return x < 0 ? 0 : x > 255 ? 255 : x;
++}
++
++static inline u16 LaowuYuv(u8 y, u8 u, u8 v)
++{
++	int l = 298 * (y - 16) + 128;
++	int cb = u - 128, cr = v - 128;
++	u32 r = LaowuClamp((l + 409 * cr) >> 8);
++	u32 g = LaowuClamp((l - 100 * cb - 208 * cr) >> 8);
++	u32 b = LaowuClamp((l + 516 * cb) >> 8);
++
++	return ((r & 248) << 8) | ((g & 252) << 3) | (b >> 3);
++}
++
++static inline u16 LaowuMix(u16 dst, u16 src, unsigned int alpha)
++{
++	u32 a, b;
++
++	if (!alpha)
++		return dst;
++	if (alpha == 255)
++		return src;
++	/* Blend all three 565 channels in two packed lanes. */
++	a = (dst | ((u32)dst << 16)) & 0x07e0f81f;
++	b = (src | ((u32)src << 16)) & 0x07e0f81f;
++	a = (a + (((b - a) * ((alpha + 4) >> 3)) >> 5)) & 0x07e0f81f;
++	return a | (a >> 16);
++}
++#endif
+--- a/drivers/gpu/drm/sun4i/suniv_compose.c
++++ b/drivers/gpu/drm/sun4i/suniv_compose.c
+@@ -0,0 +1,186 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/dma-buf.h>
++#include <asm/unaligned.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_fb_cma_helper.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_cma_helper.h>
++#include "suniv_dual.h"
++#include "sun4i_crtc.h"
++#include "sun4i_tcon.h"
++#include "suniv_pixels.h"
++
++#ifdef LAOWU_DUAL
++struct LaowuPlane {
++	struct drm_plane_state *s;
++	const u8 *data[2];
++	struct dma_buf *buf[2];
++	u32 step_x, step_y;
++	int left, right, top, bottom;
++};
++
++/* Validate before swapping state. GEM's generic size test assumes linear rows. */
++int LaowuCheck(struct drm_crtc_state *state)
++{
++	struct drm_plane *plane;
++
++	if (state->active && (state->mode.hdisplay != 360 ||
++			      state->mode.vdisplay != 640))
++		return -EINVAL;
++	drm_for_each_plane_mask(plane, state->crtc->dev, state->plane_mask) {
++		struct drm_plane_state *s = drm_atomic_get_plane_state(state->state, plane);
++		struct drm_framebuffer *fb;
++		unsigned int i;
++		bool tiled;
++
++		if (IS_ERR(s))
++			return PTR_ERR(s);
++		fb = s->fb;
++		if (!fb || !s->crtc_w || !s->crtc_h || s->crtc_w > 8192 ||
++		    s->crtc_h > 8192 || fb->format->num_planes > 2 ||
++		    s->crtc_x < -8192 || s->crtc_x > 8192 ||
++		    s->crtc_y < -8192 || s->crtc_y > 8192 || s->normalized_zpos >= 4)
++			return -EINVAL;
++		tiled = fb->modifier == DRM_FORMAT_MOD_ALLWINNER_TILED;
++		if (tiled && fb->format->format != DRM_FORMAT_NV12)
++			return -EINVAL;
++		for (i = 0; i < fb->format->num_planes; i++) {
++			struct drm_gem_cma_object *o = drm_fb_cma_get_gem_obj(fb, i);
++			u32 rows = i ? DIV_ROUND_UP(fb->height, 2) : fb->height;
++			u32 last = i ? ALIGN(fb->width, 2) : fb->width * fb->format->cpp[0];
++			u32 pitch = fb->pitches[i];
++
++			if (tiled) {
++				if (pitch & 31)
++					return -EINVAL;
++				rows = ALIGN(rows, 32);
++				last = pitch;
++			}
++			if (!o || !o->vaddr || pitch < last ||
++			    (u64)fb->offsets[i] + (u64)(rows - 1) * pitch + last > o->base.size)
++				return -EINVAL;
++		}
++	}
++	return 0;
++}
++
++static void LaowuRow(const struct LaowuPlane *p, int y, u16 *row, const u32 *pal)
++{
++	const struct drm_plane_state *s = p->s;
++	const struct drm_framebuffer *fb = s->fb;
++	unsigned int sy = (s->src_y + (y - s->crtc_y) * p->step_y) >> 16;
++	u32 pos = s->src_x + (p->left - s->crtc_x) * p->step_x;
++	u32 fmt = fb->format->format, pitch = fb->pitches[0];
++	bool tiled = fb->modifier == DRM_FORMAT_MOD_ALLWINNER_TILED;
++	const u8 *line = p->data[0] + sy * pitch;
++	unsigned int opacity = s->alpha >> 8;
++	int x;
++
++	if (fmt == DRM_FORMAT_RGB565 && opacity == 255 && p->step_x == 65536) {
++		memcpy(row + p->left, line + (pos >> 16) * 2, (p->right - p->left) * 2);
++		return;
++	}
++	for (x = p->left; x < p->right; x++, pos += p->step_x) {
++		unsigned int sx = pos >> 16, alpha = opacity;
++		u32 rgb;
++		u16 src;
++
++		switch (fmt) {
++		case DRM_FORMAT_NV12: {
++			u32 l = LaowuOffset(sx, sy, pitch, tiled);
++			u32 uv = LaowuOffset(sx & ~1U, sy / 2, fb->pitches[1], tiled);
++
++			src = LaowuYuv(p->data[0][l], p->data[1][uv], p->data[1][uv + 1]);
++			break;
++		}
++		case DRM_FORMAT_RGB565:
++			src = get_unaligned_le16(line + sx * 2);
++			break;
++		case DRM_FORMAT_ARGB1555:
++			src = get_unaligned_le16(line + sx * 2);
++			if (!(src & 0x8000))
++				continue;
++			src = ((src & 0x7fe0) << 1) | ((src >> 4) & 32) | (src & 31);
++			break;
++		default:
++			if (fmt == DRM_FORMAT_C8)
++				rgb = pal[line[sx]];
++			else if (fmt == DRM_FORMAT_RGB888) {
++				const u8 *v = line + sx * 3;
++
++				rgb = v[0] | (v[1] << 8) | (v[2] << 16);
++			} else
++				rgb = get_unaligned_le32(line + sx * 4);
++			if (fmt == DRM_FORMAT_C8 || fmt == DRM_FORMAT_ARGB8888) {
++				if (!(rgb >> 24))
++					continue;
++				alpha = ((rgb >> 24) * (opacity + 1)) >> 8;
++			}
++			src = ((rgb >> 8) & 0xf800) | ((rgb >> 5) & 0x7e0) | ((rgb >> 3) & 31);
++		}
++		row[x] = LaowuMix(row[x], src, alpha);
++	}
++}
++
++void LaowuCompose(struct drm_crtc *crtc, struct fb_info *lcd)
++{
++	struct sun4i_tcon *tcon = drm_crtc_to_sun4i_crtc(crtc)->tcon;
++	struct LaowuPlane layers[4] = {};
++	struct drm_plane *plane;
++	int i, j, y;
++
++	drm_for_each_plane_mask(plane, crtc->dev, crtc->state->plane_mask) {
++		struct drm_plane_state *s = plane->state;
++		struct LaowuPlane *p = &layers[s->normalized_zpos];
++		struct drm_framebuffer *fb = s->fb;
++
++		p->left = max(0, s->crtc_x);
++		p->top = max(0, s->crtc_y);
++		p->right = min(360, s->crtc_x + (int)s->crtc_w);
++		p->bottom = min(640, s->crtc_y + (int)s->crtc_h);
++		if (p->left >= p->right || p->top >= p->bottom)
++			continue;
++		p->step_x = s->src_w / s->crtc_w;
++		p->step_y = s->src_h / s->crtc_h;
++		if (fb->format->format == DRM_FORMAT_C8)
++			LaowuPalette(tcon->lcd_palette);
++		for (i = 0; i < fb->format->num_planes; i++) {
++			struct drm_gem_cma_object *o = drm_fb_cma_get_gem_obj(fb, i);
++
++			p->data[i] = (u8 *)o->vaddr + fb->offsets[i];
++			if (o->base.import_attach) {
++				struct dma_buf *buf = o->base.import_attach->dmabuf;
++
++				if (i && buf == p->buf[0])
++					continue;
++				if (dma_buf_begin_cpu_access(buf, DMA_FROM_DEVICE))
++					goto done;
++				p->buf[i] = buf;
++			}
++		}
++		p->s = s;
++	}
++
++	/* Only write the WC destination. Never blend by reading it back. */
++	for (y = 0; y < 640; y++) {
++		memset(tcon->lcd_row, 0, sizeof(tcon->lcd_row));
++		for (i = 0; i < ARRAY_SIZE(layers); i++) {
++			struct LaowuPlane *p = &layers[i];
++
++			if (p->s && y >= p->top && y < p->bottom)
++				LaowuRow(p, y, tcon->lcd_row, tcon->lcd_palette);
++		}
++		memcpy(lcd->screen_buffer + y * lcd->fix.line_length,
++		       tcon->lcd_row, sizeof(tcon->lcd_row));
++		if (!(y & 31))
++			cond_resched();
++	}
++	wmb();
++done:
++	for (i = 0; i < ARRAY_SIZE(layers); i++)
++		for (j = 0; j < 2; j++)
++			if (layers[i].buf[j])
++				dma_buf_end_cpu_access(layers[i].buf[j], DMA_FROM_DEVICE);
++}
++#endif
