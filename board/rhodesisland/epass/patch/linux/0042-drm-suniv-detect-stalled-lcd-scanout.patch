@@ -1,0 +1,265 @@
+--- a/drivers/staging/shirogane/tcon-ddma.c
++++ b/drivers/staging/shirogane/tcon-ddma.c
+@@ -193,6 +193,68 @@
+ 	return 0;
+ }
+ 
++/* The LCD DMA cookie never completes. Check both the timing generator
++ * and a real reload of the byte counter before handing the DEBE to TV.
++ */
++struct ScanoutProbe {
++	u32 last, low, high, line;
++	unsigned int changes, wraps, lines;
++};
++
++static void SampleScanout(struct ScanoutProbe *probe, u32 count, u32 line)
++{
++	probe->low = min(probe->low, count);
++	probe->high = max(probe->high, count);
++	if (count != probe->last)
++		probe->changes++;
++	if (count > probe->last)
++		probe->wraps++;
++	if (line != probe->line)
++		probe->lines++;
++	probe->last = count;
++	probe->line = line;
++}
++
++static bool ScanoutRunning(const struct ScanoutProbe *probe)
++{
++	return probe->lines >= 2 && probe->changes >= 3 && probe->wraps;
++}
++
++static bool CheckScanout(struct fb_info *info)
++{
++	struct LaowuLcd *lcd = info->par;
++	struct dma_tx_state state = {};
++	struct ScanoutProbe probe;
++	unsigned int attempt, i;
++	u32 debug;
++
++	/* A 360x640 panel at 24 MHz has a frame time of about 15 ms.
++	 * Ignore the startup interval and vary the sample phase.
++	 */
++	usleep_range(16000, 18000);
++	for (attempt = 0; attempt < 2; attempt++) {
++		dmaengine_tx_status(lcd->chan, lcd->cookie, &state);
++		debug = readl(lcd->base + TCON_DEBUG);
++		probe = (struct ScanoutProbe){
++			.last = state.residue, .low = state.residue,
++			.high = state.residue, .line = (debug >> 16) & 1023,
++		};
++		for (i = 0; i < 32; i++) {
++			usleep_range(1100 + (i % 3) * 250, 1800);
++			dmaengine_tx_status(lcd->chan, lcd->cookie, &state);
++			debug = readl(lcd->base + TCON_DEBUG);
++			SampleScanout(&probe, state.residue, (debug >> 16) & 1023);
++		}
++		dev_info(info->device,
++			 "LCD probe lines=%u residue=%u..%u changes=%u wraps=%u underflow=%u\n",
++			 probe.lines, probe.low, probe.high, probe.changes,
++			 probe.wraps, debug >> 31);
++		if (ScanoutRunning(&probe))
++			return true;
++	}
++	return false;
++}
++
+ static ssize_t ScanoutStatus(struct device *dev, struct device_attribute *attr,
+ 			     char *buf)
+ {
+@@ -204,10 +266,12 @@
+ 
+ 	status = dmaengine_tx_status(lcd->chan, lcd->cookie, &state);
+ 	return scnprintf(buf, PAGE_SIZE,
+-			 "ctl=%08x dclk=%lu line=%u underflow=%u dma=%d residue=%u\n",
++			 "ctl=%08x dclk=%lu line=%u underflow=%u dma=%d residue=%u "
++			 "gctl=%08x tv_line=%u tv_underflow=%u\n",
+ 			 readl(lcd->base + TCON0_CTL),
+ 			 clk_get_rate(lcd->mod) / lcd->div,
+-			 (debug >> 16) & 1023, debug >> 31, status, state.residue);
++			 (debug >> 16) & 1023, debug >> 31, status, state.residue,
++			 readl(lcd->base + TCON_GCTL), debug & 8191, (debug >> 30) & 1);
+ }
+ static DEVICE_ATTR(scanout, 0444, ScanoutStatus, NULL);
+ 
+@@ -312,6 +376,10 @@
+ 	ret = StartScanout(info, res->start + TCON0_DATA);
+ 	if (ret)
+ 		goto reset;
++	if (!CheckScanout(info) && base) {
++		ret = -ENOLINK;
++		goto stop;
++	}
+ 	if (!base)
+ 		platform_set_drvdata(pdev, info);
+ 	ret = register_framebuffer(info);
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -1128,16 +1128,21 @@
+ #ifdef LAOWU_DUAL
+ static bool LaowuWriteback;
+ module_param_named(writeback, LaowuWriteback, bool, 0444);
+-MODULE_PARM_DESC(writeback, "Enable experimental Laowu dual display writeback");
++MODULE_PARM_DESC(writeback, "Enable experimental RGB dual display writeback");
+ 
+-static int LaowuDualStart(struct sun4i_tcon *tcon, struct sunxi_engine *engine)
++static bool LcdFallback;
++module_param_named(lcd_fallback, LcdFallback, bool, 0444);
++MODULE_PARM_DESC(lcd_fallback, "LCD DMA stalled, using DEBE for LCD only");
++
++static int StartDualLcd(struct sun4i_tcon *tcon, struct sunxi_engine *engine)
+ {
+-	struct drm_display_mode mode = {};
++	struct sun4i_backend *backend = engine_to_sun4i_backend(engine);
+ 	struct device *dev = tcon->dev;
+ 	int ret;
+ 
+-	if (!engine_to_sun4i_backend(engine)->dual)
++	if (!backend->dual)
+ 		return -EINVAL;
++	LcdFallback = false;
+ 	tcon->tv_parent = devm_clk_get(dev, "tv-2x");
+ 	if (IS_ERR(tcon->tv_parent))
+ 		return PTR_ERR(tcon->tv_parent);
+@@ -1151,11 +1156,44 @@
+ 	if (ret)
+ 		goto parent;
+ 	ret = clk_prepare_enable(tcon->dclk);
+-	if (ret)
+-		goto lcd;
++	if (!ret)
++		return 0;
++	LaowuStop(tcon->lcd);
++	tcon->lcd = NULL;
++parent:
++	clk_rate_exclusive_put(tcon->tv_parent);
++pll:
++	clk_rate_exclusive_put(tcon->sclk0);
++	if (ret == -ENOLINK) {
++		/* DDMA is already stopped. TV and CSC have not been enabled.
++		 * Register the normal hardware planes and let DRM set TCON0.
++		 */
++		backend->dual = false;
++		LcdFallback = true;
++		dev_warn(dev, "LCD DDMA stalled, using DEBE for LCD only (TV off)\n");
++		return 0;
++	}
++	return ret;
++}
++
++static void StopDualLcd(struct sun4i_tcon *tcon)
++{
++	clk_disable_unprepare(tcon->dclk);
++	LaowuStop(tcon->lcd);
++	tcon->lcd = NULL;
++	clk_rate_exclusive_put(tcon->tv_parent);
++	clk_rate_exclusive_put(tcon->sclk0);
++}
++
++static int StartDualTv(struct sun4i_tcon *tcon, struct sunxi_engine *engine)
++{
++	struct drm_display_mode mode = {};
++	struct device *dev = tcon->dev;
++	int ret;
++
+ 	ret = LaowuPalInit(tcon, &mode);
+ 	if (ret)
+-		goto dot;
++		return ret;
+ 	sun4i_tcon1_mode_set(tcon, &mode);
+ 	if (clk_get_rate(tcon->tv_parent) != 27000000 ||
+ 	    clk_get_rate(tcon->sclk1) != 13500000 ||
+@@ -1187,14 +1225,6 @@
+ 	clk_disable_unprepare(tcon->sclk1);
+ encoder:
+ 	LaowuPalEnable(tcon, false);
+-dot:
+-	clk_disable_unprepare(tcon->dclk);
+-lcd:
+-	LaowuStop(tcon->lcd);
+-parent:
+-	clk_rate_exclusive_put(tcon->tv_parent);
+-pll:
+-	clk_rate_exclusive_put(tcon->sclk0);
+ 	return ret;
+ }
+ 
+@@ -1209,11 +1239,8 @@
+ 			   SUN4I_TCON1_CTL_TCON_ENABLE, 0);
+ 	LaowuPalLayer(tcon->crtc->engine, NULL);
+ 	clk_disable_unprepare(tcon->sclk1);
+-	clk_disable_unprepare(tcon->dclk);
+-	LaowuStop(tcon->lcd);
+ 	unregister_framebuffer(tcon->tv);
+-	clk_rate_exclusive_put(tcon->tv_parent);
+-	clk_rate_exclusive_put(tcon->sclk0);
++	StopDualLcd(tcon);
+ }
+ #endif
+ 
+@@ -1366,16 +1393,25 @@
+ 			 clk_get_rate(tcon->dclk));
+ 	}
+ 
+-	ret = sun4i_tcon_init_irq(dev, tcon);
+-	if (ret) {
+-		dev_err(dev, "Couldn't init our TCON interrupts\n");
+-		goto err_free_dotclock;
++#ifdef LAOWU_DUAL
++	/* Choose the plane formats only after testing the LCD request line. */
++	if (of_property_read_bool(dev->of_node, "srgn,dual-display")) {
++		ret = StartDualLcd(tcon, engine);
++		if (ret)
++			goto err_free_dotclock;
+ 	}
+-
++#endif
+ 	tcon->crtc = sun4i_crtc_init(drm, engine, tcon);
+-	if (IS_ERR(tcon->crtc)) {
++	if (IS_ERR_OR_NULL(tcon->crtc)) {
+ 		dev_err(dev, "Couldn't create our CRTC\n");
+-		ret = PTR_ERR(tcon->crtc);
++		ret = tcon->crtc ? PTR_ERR(tcon->crtc) : -ENOMEM;
++		goto err_free_dotclock;
++	}
++
++	/* The IRQ handler dereferences tcon->crtc. */
++	ret = sun4i_tcon_init_irq(dev, tcon);
++	if (ret) {
++		dev_err(dev, "Couldn't init our TCON interrupts\n");
+ 		goto err_free_dotclock;
+ 	}
+ 
+@@ -1399,7 +1435,7 @@
+ 			goto err_free_dotclock;
+ 	}
+ 
+-	if (tcon->quirks->needs_de_be_mux) {
++	if (!tcon->lcd && tcon->quirks->needs_de_be_mux) {
+ 		/*
+ 		 * We assume there is no dynamic muxing of backends
+ 		 * and TCONs, so we select the backend with same ID.
+@@ -1419,8 +1455,8 @@
+ 	}
+ 
+ #ifdef LAOWU_DUAL
+-	if (of_property_read_bool(dev->of_node, "srgn,dual-display")) {
+-		ret = LaowuDualStart(tcon, engine);
++	if (tcon->lcd) {
++		ret = StartDualTv(tcon, engine);
+ 		if (ret) {
+ 			dev_err(dev, "dual display setup failed: %d\n", ret);
+ 			goto err_free_dotclock;
+@@ -1432,6 +1468,10 @@
+ 	return 0;
+ 
+ err_free_dotclock:
++#ifdef LAOWU_DUAL
++	if (tcon->lcd)
++		StopDualLcd(tcon);
++#endif
+ 	if (tcon->quirks->has_channel_0)
+ 		sun4i_dclk_free(tcon);
+ err_free_clocks:
