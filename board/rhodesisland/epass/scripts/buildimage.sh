@@ -135,21 +135,25 @@ echo ============ start building SD Card image ============
 python3 gensdimage.py
 
 # Keep the normal SD / DFU defaults. Only replace files in the copy's p1.
-BuildLaowuImage() {
-    variant="$1"
-    target="sd_laowu_${variant}.img"
+BuildPanelImage() {
+    panel="$1"
+    variant="$2"
+    target="sd_${panel}_${variant}.img"
     echo "building ${target}..."
     cp --sparse=always sd_image.img "${target}.tmp"
     test_boot="${target}.tmp@@1048576"
-    config="env-laowu-${variant}.txt"
-    screen="laowu_${2:-$variant}"
+    config="env-${panel}-${variant}.txt"
+    screen="${panel}_${variant}"
+    if [ "$variant" = wb ]; then
+        screen="${panel}_dual"
+    fi
     sed "s/^screen=.*/screen=${screen}/" env.txt > "$config"
     grep -Fqx "screen=${screen}" "$config"
-    if [ -n "${3:-}" ]; then
-        printf 'extracmd=%s\n' "$3" >> "$config"
+    if [ "$variant" = wb ]; then
+        echo 'extracmd=sun4i_tcon.writeback=1' >> "$config"
     fi
     "${HOST_DIR}/bin/mcopy" -o -i "$test_boot" "$config" ::env.txt
-    "${HOST_DIR}/bin/mcopy" -o -i "$test_boot" "README-laowu-${variant}.txt" ::README.txt
+    "${HOST_DIR}/bin/mcopy" -o -i "$test_boot" "README-${panel}-${variant}.txt" ::README.txt
     mv -f "${target}.tmp" "$target"
 }
 
@@ -164,32 +168,39 @@ Set screen=laowu and reboot to restore the regular DE and DRM interface.
 请先核对 env.txt 的板号，默认 0.6。实验模式下启动后应显示彩条。
 串口运行 lcd-ddma status 检查取数。改回 screen=laowu 后重启恢复原界面。
 EOF
-cat > README-laowu-dual.txt << 'EOF'
-Laowu LCD + PAL TV OUT / 双屏异显实验镜像
+BuildPanelImage laowu dma
+
+BuildDualImages() {
+    panel="$1"
+    label="$2"
+    cat > "README-${panel}-dual.txt" << EOF
+${label} LCD + PAL TV OUT / 双屏异显实验镜像
 
 Check device_rev in env.txt before boot. Default is 0.6. Do not add ext=cvbs.
 LCD runs the regular DRM application via software composition and DDMA.
 TV OUT uses PAL 576i for the RhodeIsland ePass basic terminal.
 From a serial shell run lcd-ddma status, then echo '?6*7' > /run/tv-basic.in
-To restore normal LCD operation set screen=laowu and reboot.
+To restore normal LCD operation set screen=${panel} and reboot.
 
 请核对 env.txt 中的板号，默认 0.6。请勿叠加 ext=cvbs。
-LCD 启动原应用，电视显示 BASIC。原硬件合成模式可改回 screen=laowu。
+LCD 启动原应用，电视显示 BASIC。原硬件合成模式可改回 screen=${panel}。
 EOF
-cat > README-laowu-wb.txt << 'EOF'
-Laowu LCD + PAL TV OUT / 双屏回写实验镜像
+    cat > "README-${panel}-wb.txt" << EOF
+${label} LCD + PAL TV OUT / 双屏回写实验镜像
 
 Check device_rev in env.txt before boot. Default is 0.6. Do not add ext=cvbs.
 LCD keeps the DRM application. DEFE tries NV12 conversion with software fallback.
 TV OUT keeps the BASIC terminal. DEBE capture is available on request.
 Remove sun4i_tcon.writeback=1 from extracmd and reboot for software dual mode.
 
-请核对板号，默认 0.6。保留 screen=laowu_dual，请勿叠加 ext=cvbs。
+请核对板号，默认 0.6。保留 screen=${panel}_dual，请勿叠加 ext=cvbs。
 LCD 保留原应用，TV 显示 BASIC。删除回写参数并重启可恢复软件双屏模式。
 EOF
-BuildLaowuImage dma
-BuildLaowuImage dual
-BuildLaowuImage wb dual sun4i_tcon.writeback=1
+    BuildPanelImage "$panel" dual
+    BuildPanelImage "$panel" wb
+}
+BuildDualImages laowu Laowu
+BuildDualImages hsd "HSD ST7701"
 
 rm ubinize-rootfs.cfg
 rm -f rootfs_ubifs.img

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only checks for the laowu SD image variants, run from Buildroot."""
+"""Read-only checks for the HSD and Laowu image variants, run from Buildroot."""
 from pathlib import Path
 from subprocess import check_output, run
 from tempfile import TemporaryDirectory
@@ -8,7 +8,17 @@ M = 1024 * 1024
 images = Path("output/images")
 normal = images / "sd_image.img"
 assert normal.stat().st_size == 306 * M
-assert b"laowu_dual" in (images / "u-boot-sunxi-with-spl.bin").read_bytes()
+panels = ("laowu", "hsd")
+for boot in ("u-boot.bin", "u-boot-sunxi-with-spl.bin", "u-boot-sunxi-with-nand-spl.bin"):
+    env = (images / boot).read_bytes().split(b"\0")
+    splash = next(entry for entry in env if entry.startswith(b"splash="))
+    for panel in panels:
+        assert f'"{panel}_dual"'.encode() in splash.split(b"; then")[0], boot
+    assert b'"laowu_dma"' in splash
+with normal.open("rb") as sd:
+    sd.seek(0x2000)
+    spl = (images / "u-boot-sunxi-with-spl.bin").read_bytes()
+    assert sd.read(len(spl)) == spl
 linux = Path("output/build/linux-5.4.99")
 assert b"sun4i_tcon.writeback\0" in (linux / "vmlinux").read_bytes()
 assert (linux / "arch/arm/boot/zImage").read_bytes() == (images / "zImage").read_bytes()
@@ -16,20 +26,23 @@ kernel = (images / "kernel.itb").read_bytes()
 assert (images / "zImage").read_bytes() in kernel
 assert (images / "boot.itb").read_bytes()[M:] == kernel
 assert check_output(["mtype", "-i", images / "bootfs.vfat", "::kernel.itb"]) == kernel
-assert b"fdt-screen-laowu_dual" in (images / "dtbs.itb").read_bytes()
-assert (images / "dt/screen/laowu_dual.dtbo").read_bytes() in (images / "dtbs.itb").read_bytes()
+fit = images / "dtbs.itb"
+assert (images / "boot.itb").read_bytes().startswith(fit.read_bytes())
+assert check_output(["mtype", "-i", images / "bootfs.vfat", "::dtbs.itb"]) == fit.read_bytes()
+for panel in panels:
+    data = check_output(["fdtget", "-t", "bx", fit, f"/images/fdt-screen-{panel}_dual", "data"])
+    assert bytes(int(x, 16) for x in data.split()) == (images / f"dt/screen/{panel}_dual.dtbo").read_bytes()
 with TemporaryDirectory() as tmp:
     fat = Path(tmp) / "boot.fat"
     normal_env = b"device_rev=0.6\nscreen=hsd\n"
     assert check_output(["mtype", "-i", f"{normal}@@{M}", "::env.txt"]) == normal_env
-    dual_env = normal_env.replace(b"screen=hsd", b"screen=laowu_dual")
-    profiles = {
-        "dma": normal_env.replace(b"screen=hsd", b"screen=laowu_dma"),
-        "dual": dual_env,
-        "wb": dual_env + b"extracmd=sun4i_tcon.writeback=1\n",
-    }
-    for variant, expected_env in profiles.items():
-        image = images / f"sd_laowu_{variant}.img"
+    profiles = {("laowu", "dma"): b"device_rev=0.6\nscreen=laowu_dma\n"}
+    for panel in panels:
+        dual = f"device_rev=0.6\nscreen={panel}_dual\n".encode()
+        profiles[panel, "dual"] = dual
+        profiles[panel, "wb"] = dual + b"extracmd=sun4i_tcon.writeback=1\n"
+    for (panel, variant), expected_env in profiles.items():
+        image = images / f"sd_{panel}_{variant}.img"
         assert normal.stat().st_size == image.stat().st_size
         with normal.open("rb") as src, image.open("rb") as dst:
             assert src.read(M) == dst.read(M)
@@ -41,10 +54,12 @@ with TemporaryDirectory() as tmp:
         for name in ("kernel.itb", "dtbs.itb", "env.txt", "README.txt"):
             data = check_output(["mtype", "-i", fat, "::" + name])
             if name.endswith(".txt"):
-                name = name.replace(".txt", f"-laowu-{variant}.txt")
+                name = name.replace(".txt", f"-{panel}-{variant}.txt")
             assert data == (images / name).read_bytes()
             if name.startswith("env-"):
-                assert data == expected_env, (variant, data)
+                assert data == expected_env, (panel, variant, data)
+            if name.startswith("README-"):
+                assert f"screen={panel}".encode() in data
         print(image, "OK")
 
 for name in ("etc/init.d/S01app", "etc/init.d/S16tvbasic", "usr/sbin/lcd-ddma",

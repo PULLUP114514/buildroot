@@ -1,10 +1,10 @@
-# Laowu 双屏的 DEBE 抓帧试验
+# HSD 和 Laowu 双屏的 DEBE 抓帧试验
 
 [全志 F1C200s 用户手册 v1.0，第 230–231 页](https://linux-sunxi.org/images/2/21/Allwinner_F1C200s_User_Manual_V1.0.pdf#page=230) 的 5.3.5.33 至 5.3.5.35 描述了 DEBE 回写。双屏时 DEBE 的正常输出是电视画面。WB_ONLY 清零时回写同一份输出，置位时会绕过 LCD/TV 控制器。驱动始终保持 WB_ONLY 为零，保留 PAL 输出。此试验能检查 TV 合成结果，无法同时用这一个后端给 LCD 生成另一组图层。
 
 ## 上板检查
 
-使用带回写补丁的内核，选择 `screen=laowu_dual`，内核命令行加入 `sun4i_tcon.writeback=1`。待 TV 显示 BASIC 后，在板端以 root 运行下列命令。抓取期间请仅使用一个读写进程，避免其他进程提前释放快照。
+使用带回写补丁的内核，按面板选择 `screen=hsd_dual` 或 `screen=laowu_dual`，内核命令行加入 `sun4i_tcon.writeback=1`。待 TV 显示 BASIC 后，在板端以 root 运行下列命令。抓取期间请仅使用一个读写进程，避免其他进程提前释放快照。
 
 ```sh
 cd /sys/class/graphics/fb0/device || exit 1

@@ -1,4 +1,4 @@
-# Laowu 双屏的 DEFE 独立回写（0040）
+# HSD 和 Laowu 双屏的 DEFE 独立回写（0040）
 
 实验模式保留 LCD 的 DRM 接口和原应用。TV OUT 继续独占 DEBE 和 TCON1，显示 PAL 终端。根据[全志 F1C200s 用户手册 v1.0 第 196–206 页](https://linux-sunxi.org/images/2/21/Allwinner_F1C200s_User_Manual_V1.0.pdf#page=196)，DEFE 的帧控制寄存器可以选择只写 DRAM。驱动设置 bit 11，使用原来的缩放系数和 BT.601 矩阵，把一层 NV12 缩放并转换为紧密排列的 32 位 ARGB。DEFE 的回写地址以字节为单位，与 [DEBE 抓帧](debe-capture.md) 的位地址不同。两者分开申请缓冲，使用 DRM 主设备的 DMA 地址。
 
@@ -10,7 +10,7 @@
 
 ## 板端验证
 
-启动 `screen=laowu_dual` 并传入 `sun4i_tcon.writeback=1`。启动时先把 64×64 的 MB32 红蓝白黑测试图回写成 32×32，确认硬件空闲、首尾像素 alpha 为 255、四个色块中心正确、末尾保护字完好，才允许视频层使用 DEFE。每帧等待回写最多约 30 ms，检查忙标志、首尾和保护字。该检查不能发现所有内部坏点。
+按面板选择 `screen=hsd_dual` 或 `screen=laowu_dual` 并传入 `sun4i_tcon.writeback=1`。启动时先把 64×64 的 MB32 红蓝白黑测试图回写成 32×32，确认硬件空闲、首尾像素 alpha 为 255、四个色块中心正确、末尾保护字完好，才允许视频层使用 DEFE。每帧等待回写最多约 30 ms，检查忙标志、首尾和保护字。该检查不能发现所有内部坏点。
 
 用串口 root shell 在同一段视频播放期间做对照。先记下两次状态，关闭加速后看同一场景，最后重新自检。
 
