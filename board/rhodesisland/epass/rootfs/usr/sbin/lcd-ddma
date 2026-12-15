@@ -1,25 +1,31 @@
 #!/bin/sh
-# "active" is the bars-only profile and must never suppress dual DRM startup.
+# Only the color bars test suppresses the regular DRM application.
 tcon=/proc/device-tree/soc/lcd-controller@1c0c000
-fallback=/sys/module/sun4i_tcon/parameters/lcd_fallback
-if [ -e "$tcon/srgn,dual-display" ] && [ -r "$fallback" ] && [ "$(cat "$fallback")" = Y ]; then
-    case "${1:-status}" in
-        dual|active) exit 1 ;;
-        status)
+params=/sys/module/sun4i_tcon/parameters
+mode=normal
+if [ -e "$tcon/srgn,dual-display" ]; then
+    mode=dual
+    if [ -r "$params/lcd_fallback" ] && [ "$(cat "$params/lcd_fallback")" = Y ]; then
+        mode=fallback
+    elif [ -r "$params/lcd_only" ] && [ "$(cat "$params/lcd_only")" = Y ]; then
+        mode=lcd
+    fi
+elif [ -r "$tcon/compatible" ] &&
+     [ "$(tr '\000' '\n' < "$tcon/compatible" | head -n 1)" = srgn,suniv-laowu-ddma ]; then
+    mode=bars
+fi
+case "${1:-status}" in
+    dual) test "$mode" = dual ;;
+    active) test "$mode" = bars ;;
+    status)
+        if [ "$mode" = fallback ]; then
             echo "LCD DDMA stalled at boot. DEBE drives the LCD only. TV OUT is off."
             echo "Check dmesg for LCDC DDMA and LCD probe"
             exit 0
-            ;;
-    esac
-fi
-case "${1:-status}" in
-    dual) test -e "$tcon/srgn,dual-display" ;;
-    active)
-        [ -r "$tcon/compatible" ] &&
-            [ "$(tr '\000' '\n' < "$tcon/compatible" | head -n 1)" = srgn,suniv-laowu-ddma ]
-        ;;
-    status)
-        if "$0" dual; then
+        elif [ "$mode" = lcd ] || [ "$mode" = dual ]; then
+            if [ "$mode" = lcd ]; then
+                echo "LCD-only DRM with DDMA. TV OUT is off."
+            fi
             status=/sys/class/graphics/fb0/scanout
             cat /proc/fb
             if [ -e "$tcon/srgn,swap-b-r" ]; then
@@ -27,7 +33,7 @@ case "${1:-status}" in
             else
                 echo "TCON0 device tree: red/blue swap disabled"
             fi
-        elif "$0" active; then
+        elif [ "$mode" = bars ]; then
             status=/sys/class/graphics/fb0/device/scanout
         else
             echo "Select hsd_dual, laowu_dual or laowu_dma in the boot environment" >&2
