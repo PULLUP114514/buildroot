@@ -63,9 +63,10 @@ ifeq ($(BR2_nios2),y)
 E2FSPROGS_CONF_ENV += ac_cv_func_fallocate=no
 endif
 
-E2FSPROGS_CONF_ENV += ac_cv_path_LDCONFIG=true
-
-HOST_E2FSPROGS_CONF_ENV += ac_cv_path_LDCONFIG=true
+# configure does not recognize uutils mkdir and falls back to a relative
+# config/install-sh path that breaks in recursive install targets.
+E2FSPROGS_CONF_ENV += ac_cv_path_LDCONFIG=true MKDIR_P="mkdir -p"
+HOST_E2FSPROGS_CONF_ENV += ac_cv_path_LDCONFIG=true MKDIR_P="mkdir -p"
 
 E2FSPROGS_INSTALL_STAGING_OPTS = \
 	DESTDIR=$(STAGING_DIR) \
