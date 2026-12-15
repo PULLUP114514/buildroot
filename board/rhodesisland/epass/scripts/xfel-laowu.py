@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Flash an archived ePass laowu_dual set using the Mostima_ FEL mailbox."""
+import argparse
+import hashlib
+from pathlib import Path
+import shlex
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+
+DFU = "1f3a:1010"
+FILES = {
+    "nand": ("u-boot-sunxi-with-nand-spl.bin", "boot.itb", "rootfs_ubi.img"),
+    "sd": ("u-boot-sunxi-with-spl.bin", "bootfs.vfat", "rootfs.ext4"),
+}
+
+
+def Mailbox(medium, rev):
+    env = f"device_rev={rev}\nscreen=laowu_dual\n".encode() + b"\0"
+    # Flags zero: no user data wipe and no forced NAND scrub.
+    return struct.pack("<8sBB2xI", b"Mostima_", 1 if medium == "nand" else 2,
+                       0, len(env)) + env
+
+
+def VerifyArchive(root, names):
+    manifest = {}
+    for line in (root / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split(None, 1)
+        manifest[name] = digest
+    for name in names:
+        path = root / "images" / name
+        if hashlib.sha256(path.read_bytes()).hexdigest() != manifest.get("images/" + name):
+            raise SystemExit(f"SHA-256 mismatch: {name}")
+
+
+def WaitDfu():
+    end = time.monotonic() + 45
+    while time.monotonic() < end:
+        result = subprocess.run(["dfu-util", "-l"], capture_output=True, text=True, timeout=5)
+        if f"found dfu: [{DFU}]" in result.stdout.lower():
+            return
+        time.sleep(0.5)
+    raise SystemExit("DFU timed out, stopped before the next partition")
+
+
+def Main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("medium", choices=FILES)
+    parser.add_argument("rev", choices=("0.1", "0.2", "0.3", "0.5", "0.6", "p0.1"))
+    parser.add_argument("--archive", type=Path, default=Path(__file__).resolve().parent)
+    parser.add_argument("--flash", action="store_true", help="execute writes (default: preview only)")
+    args = parser.parse_args()
+    root = args.archive.resolve()
+    images = root / "images"
+    names = FILES[args.medium]
+    VerifyArchive(root, ("u-boot.bin", *names))
+    info = Mailbox(args.medium, args.rev)
+    print(f"target={args.medium} device_rev={args.rev} screen=laowu_dual flags=0")
+    if args.flash:
+        if not all(shutil.which(tool) for tool in ("xfel", "dfu-util")):
+            raise SystemExit("Install xfel and dfu-util first")
+        version = subprocess.check_output(["xfel", "version"], text=True, timeout=10)
+        if "F1C100S" not in version.upper() and "F1C200S" not in version.upper():
+            raise SystemExit("Unexpected FEL device: " + version)
+    else:
+        print("PREVIEW ONLY. No USB operations.")
+
+    def Run(*cmd):
+        cmd = list(map(str, cmd))
+        print(shlex.join(cmd), flush=True)
+        if args.flash:
+            subprocess.run(cmd, check=True, timeout=300)
+
+    with tempfile.TemporaryDirectory() as temp:
+        mailbox = Path(temp) / "bootinfo.bin"
+        mailbox.write_bytes(info)
+        Run("xfel", "ddr")
+        for addr, path in (("0x80000000", mailbox), ("0x81700000", images / "u-boot.bin")):
+            check = Path(temp) / (addr + ".bin")
+            Run("xfel", "write", addr, path)
+            Run("xfel", "read", addr, hex(path.stat().st_size), check)
+            if args.flash and check.read_bytes() != path.read_bytes():
+                raise SystemExit(f"DRAM readback failed at {addr}")
+        Run("xfel", "exec", "0x81700000")
+        for alt, name in zip(("uboot", "boot", "rootfs"), names):
+            if args.flash:
+                WaitDfu()
+            Run("dfu-util", "-d", DFU, "-a", alt, "-D", images / name)
+            if args.flash:
+                time.sleep(2)
+        Run("dfu-util", "-d", DFU, "-a", "rootfs", "-e")
+
+
+if __name__ == "__main__":
+    Main()
