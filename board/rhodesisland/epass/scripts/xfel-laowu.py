@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Flash archived ePass Laowu or HSD dual-screen firmware using the Mostima_ FEL mailbox."""
+"""Flash archived ePass Laowu or HSD DDMA firmware using the Mostima_ FEL mailbox."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -18,15 +18,17 @@ FILES = {
 }
 
 
-def Environment(rev, writeback, screen="laowu"):
+def Environment(rev, variant, screen):
     env = f"device_rev={rev}\nscreen={SCREENS[screen]}\n".encode()
-    if writeback:
+    if variant == "lcd":
+        env += b"extracmd=sun4i_tcon.lcd_only=1\n"
+    elif variant == "wb":
         env += b"extracmd=sun4i_tcon.writeback=1\n"
     return env
 
 
-def Mailbox(medium, rev, writeback=False, screen="laowu"):
-    env = Environment(rev, writeback, screen) + b"\0"
+def Mailbox(medium, rev, variant, screen):
+    env = Environment(rev, variant, screen) + b"\0"
     # Flags zero: no user data wipe and no forced NAND scrub.
     return struct.pack("<8sBB2xI", b"Mostima_", 1 if medium == "nand" else 2,
                        0, len(env)) + env
@@ -60,26 +62,30 @@ def Main():
     parser.add_argument("medium", choices=FILES)
     parser.add_argument("rev", choices=("0.1", "0.2", "0.3", "0.5", "0.6", "p0.1"))
     parser.add_argument("--screen", choices=SCREENS, default="laowu",
-                        help="LCD panel for dual-screen mode (default: laowu)")
+                        help="LCD panel (default: laowu)")
     parser.add_argument("--archive", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument("--writeback", action="store_true",
-                        help="enable DEFE and DEBE experiments with a writeback archive")
+    parser.set_defaults(variant="dual")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--writeback", dest="variant", action="store_const", const="wb",
+                      help="enable DEFE and DEBE experiments in dual-screen mode")
+    mode.add_argument("--lcd-only", dest="variant", action="store_const", const="lcd",
+                      help="use LCD DDMA with automatic DEFE writeback and no TV output")
     parser.add_argument("--flash", action="store_true", help="execute writes (default: preview only)")
     args = parser.parse_args()
     root = args.archive.resolve()
     images = root / "images"
     names = FILES[args.medium]
     # Legacy Laowu software dual-screen archives may lack an environment file.
-    if args.screen == "hsd" or args.writeback:
-        variant = "wb" if args.writeback else "dual"
-        profile = f"env-{args.screen}-{variant}.txt"
+    if args.screen == "hsd" or args.variant != "dual":
+        profile = f"env-{args.screen}-{args.variant}.txt"
         VerifyArchive(root, (profile,))
-        if (images / profile).read_bytes() != Environment("0.6", args.writeback, args.screen):
+        if (images / profile).read_bytes() != Environment("0.6", args.variant, args.screen):
             raise SystemExit(f"Unexpected boot profile in archive: {profile}")
     VerifyArchive(root, ("u-boot.bin", *names))
-    info = Mailbox(args.medium, args.rev, args.writeback, args.screen)
+    info = Mailbox(args.medium, args.rev, args.variant, args.screen)
+    mode_info = "lcd_only=1" if args.variant == "lcd" else f"writeback={int(args.variant == 'wb')}"
     print(f"target={args.medium} device_rev={args.rev} screen={SCREENS[args.screen]} "
-          f"writeback={int(args.writeback)} flags=0")
+          f"{mode_info} flags=0")
     if args.flash:
         if not all(shutil.which(tool) for tool in ("xfel", "dfu-util")):
             raise SystemExit("Install xfel and dfu-util first")

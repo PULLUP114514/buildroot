@@ -1,4 +1,4 @@
-# 用 xfel 和 DFU 刷写 Laowu 或 HSD 双屏固件
+# 用 xfel 和 DFU 刷写 Laowu 或 HSD 的 DDMA 固件
 
 以下命令在包含 `images/`、`SHA256SUMS` 和 `xfel-laowu.py` 的归档目录执行。板号 `0.6` 是示例，必须按实际硬件替换。脚本默认选择 Laowu，**HSD 屏必须加 `--screen hsd`**。不加 `--flash` 只校验归档并预览命令，不访问 USB。
 
@@ -10,12 +10,20 @@
 | --- | --- | --- | --- |
 | Laowu | 软件双屏 | 省略或 `--screen laowu` | 兼容无配置文件的旧归档 |
 | Laowu | 双屏回写 | `--writeback` | `images/env-laowu-wb.txt` |
+| Laowu | 单屏 DDMA | `--lcd-only` | `images/env-laowu-lcd.txt` |
 | HSD | 软件双屏 | `--screen hsd` | `images/env-hsd-dual.txt` |
 | HSD | 双屏回写 | `--screen hsd --writeback` | `images/env-hsd-wb.txt` |
+| HSD | 单屏 DDMA | `--screen hsd --lcd-only` | `images/env-hsd-lcd.txt` |
 
-预览时核对首行的介质、板号、屏幕和回写开关。HSD 双屏应显示 `screen=hsd_dual`，Laowu 双屏应显示 `screen=laowu_dual`。回写模式会加入 `extracmd=sun4i_tcon.writeback=1`。归档配置按默认板号 `0.6` 校验，最终写入的板号取自命令行。
+预览时核对首行的介质、板号、屏幕和模式。HSD 应显示 `screen=hsd_dual`，Laowu 应显示 `screen=laowu_dual`。归档配置按默认板号 `0.6` 校验，最终写入的板号取自命令行。
+
+单屏 DDMA 和双屏回写选项互斥。`--lcd-only` 预览应显示 `lcd_only=1`，写入 `extracmd=sun4i_tcon.lcd_only=1`，保留原 LCD 应用并自动尝试 DEFE 回写，关闭电视。`--writeback` 写入 `extracmd=sun4i_tcon.writeback=1`，同时启用电视和 DEBE 抓帧入口。
 
 ```sh
+# 预览 HSD 和 Laowu 单屏 DDMA
+python3 xfel-laowu.py nand 0.6 --screen hsd --lcd-only
+python3 xfel-laowu.py sd 0.6 --lcd-only
+
 # 预览 HSD 双屏回写和软件双屏
 python3 xfel-laowu.py nand 0.6 --screen hsd --writeback
 python3 xfel-laowu.py nand 0.6 --screen hsd
@@ -40,4 +48,4 @@ NAND 模式重写引导、环境、内核和根文件系统。环境地址由当
 
 ## 验证
 
-回写模式启动后用 `cat /proc/cmdline` 核对 `sun4i_tcon.writeback=1`，再用 `lcd-ddma status` 查看 `defe_writeback` 和 `debe_capture`。离线测试可在构建目录运行 `python3 board/rhodesisland/epass/tests/xfel-laowu.py`。测试拦截所有 USB 命令，仅覆盖主机流程。
+启动后用 `cat /proc/cmdline` 核对对应的参数。单屏 DDMA 用 `lcd-ddma status` 检查[运行模式和回退状态](dual-startup.md)，并在播放 NV12 视频时观察 `defe_writeback`。双屏回写还可查看 `debe_capture`。离线测试可在构建目录运行 `python3 board/rhodesisland/epass/tests/xfel-laowu.py`。测试拦截所有 USB 命令，仅覆盖主机流程。

@@ -24,12 +24,14 @@ def WriteManifest(root):
         for p in sorted((root / "images").iterdir())))
 
 
-def Check(root, medium, enable, flash, failure=None, screen=None):
+def Check(root, medium, enable, flash, failure=None, screen=None, lcd_only=False):
     args = [str(script), medium, "0.5", "--archive", str(root)]
     if screen:
         args.extend(["--screen", screen])
     if enable:
         args.append("--writeback")
+    if lcd_only:
+        args.append("--lcd-only")
     if flash:
         args.append("--flash")
 
@@ -63,7 +65,10 @@ def Check(root, medium, enable, flash, failure=None, screen=None):
         try:
             tool.Main()
         except SystemExit as exc:
-            assert failure and failure in str(exc), exc
+            if isinstance(failure, int):
+                assert exc.code == failure, exc
+            else:
+                assert failure and failure in str(exc), exc
             assert not transfers
             if failure == "DRAM":
                 assert not any(cmd[:2] == ["xfel", "exec"] for cmd in commands)
@@ -72,8 +77,9 @@ def Check(root, medium, enable, flash, failure=None, screen=None):
             return
     assert not failure
     overlay = "hsd_dual" if screen == "hsd" else "laowu_dual"
+    mode = "lcd_only=1" if lcd_only else f"writeback={int(enable)}"
     assert output.getvalue().splitlines()[0] == (
-        f"target={medium} device_rev=0.5 screen={overlay} writeback={int(enable)} flags=0")
+        f"target={medium} device_rev=0.5 screen={overlay} {mode} flags=0")
     if not flash:
         assert not commands
         return
@@ -82,6 +88,8 @@ def Check(root, medium, enable, flash, failure=None, screen=None):
     env = f"device_rev=0.5\nscreen={overlay}\n".encode()
     if enable:
         env += b"extracmd=sun4i_tcon.writeback=1\n"
+    if lcd_only:
+        env += b"extracmd=sun4i_tcon.lcd_only=1\n"
     assert raw[16:] == env + b"\0"
     assert struct.unpack("<8sBBHI", raw[:16]) == (
         b"Mostima_", 1 if medium == "nand" else 2, 0, 0, len(env) + 1)
@@ -135,4 +143,22 @@ with TemporaryDirectory() as tmp:
         WriteManifest(root)
         Check(root, "sd", enable, True, "Unexpected boot profile", screen="hsd")
         profile.unlink()
+
+    with contextlib.redirect_stderr(io.StringIO()) as error:
+        Check(root, "nand", True, True, 2, lcd_only=True)
+    assert "--lcd-only" in error.getvalue() and "--writeback" in error.getvalue()
+
+    for screen, base in (("hsd", hsd), ("laowu", laowu)):
+        profile = images / f"env-{screen}-lcd.txt"
+        Check(root, "sd", False, True, "Missing", screen, lcd_only=True)
+        profile.write_bytes(base + b"extracmd=sun4i_tcon.lcd_only=1\n")
+        WriteManifest(root)
+        for medium in ("nand", "sd"):
+            Check(root, medium, False, False, screen=screen, lcd_only=True)
+            Check(root, medium, False, True, screen=screen, lcd_only=True)
+            Check(root, medium, False, True, "DRAM", screen, lcd_only=True)
+        profile.write_bytes(base + writeback)
+        Check(root, "nand", False, True, "SHA-256", screen, lcd_only=True)
+        WriteManifest(root)
+        Check(root, "sd", False, True, "Unexpected boot profile", screen, lcd_only=True)
 print("xfel preview, mailbox, DFU selection and pre-write failures passed")
