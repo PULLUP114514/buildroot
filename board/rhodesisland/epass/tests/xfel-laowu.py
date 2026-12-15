@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise both boot media without starting xfel or accessing USB."""
+"""Exercise both LCD panels and boot media without starting xfel or accessing USB."""
 import contextlib
 import hashlib
 import importlib.util
@@ -18,8 +18,16 @@ tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
 
-def Check(root, medium, enable, flash, failure=None):
+def WriteManifest(root):
+    (root / "SHA256SUMS").write_text("".join(
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  images/{p.name}\n"
+        for p in sorted((root / "images").iterdir())))
+
+
+def Check(root, medium, enable, flash, failure=None, screen=None):
     args = [str(script), medium, "0.5", "--archive", str(root)]
+    if screen:
+        args.extend(["--screen", screen])
     if enable:
         args.append("--writeback")
     if flash:
@@ -51,7 +59,7 @@ def Check(root, medium, enable, flash, failure=None):
     with patch.object(sys, "argv", args), patch.object(subprocess, "run", Run), \
             patch.object(subprocess, "Popen", side_effect=AssertionError("real process")), \
             patch.object(tool.shutil, "which", return_value="mock"), \
-            patch.object(tool.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            patch.object(tool.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as output:
         try:
             tool.Main()
         except SystemExit as exc:
@@ -63,12 +71,15 @@ def Check(root, medium, enable, flash, failure=None):
                 assert not commands
             return
     assert not failure
+    overlay = "hsd_dual" if screen == "hsd" else "laowu_dual"
+    assert output.getvalue().splitlines()[0] == (
+        f"target={medium} device_rev=0.5 screen={overlay} writeback={int(enable)} flags=0")
     if not flash:
         assert not commands
         return
 
     raw = memory["0x80000000"]
-    env = b"device_rev=0.5\nscreen=laowu_dual\n"
+    env = f"device_rev=0.5\nscreen={overlay}\n".encode()
     if enable:
         env += b"extracmd=sun4i_tcon.writeback=1\n"
     assert raw[16:] == env + b"\0"
@@ -84,19 +95,44 @@ with TemporaryDirectory() as tmp:
     images.mkdir()
     for name in ("u-boot.bin", *tool.FILES["sd"], *tool.FILES["nand"]):
         (images / name).write_bytes(name.encode())
+    writeback = b"extracmd=sun4i_tcon.writeback=1\n"
+    laowu = b"device_rev=0.6\nscreen=laowu_dual\n"
+    hsd = b"device_rev=0.6\nscreen=hsd_dual\n"
     profile = images / "env-laowu-wb.txt"
-    profile.write_bytes(b"device_rev=0.6\nscreen=laowu_dual\nextracmd=sun4i_tcon.writeback=1\n")
-    (root / "SHA256SUMS").write_text("".join(
-        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  images/{p.name}\n"
-        for p in sorted(images.iterdir())))
+    profile.write_bytes(laowu + writeback)
+    WriteManifest(root)
+    # Old Laowu archives must remain usable but cannot supply HSD firmware.
     for medium in ("nand", "sd"):
         for enable in (False, True):
             Check(root, medium, enable, False)
             Check(root, medium, enable, True)
+            Check(root, medium, enable, True, "Missing", screen="hsd")
         Check(root, medium, True, True, "DRAM")
+    Check(root, "nand", True, True, screen="laowu")
     profile.write_bytes(b"changed")
     Check(root, "nand", True, True, "SHA-256")
     profile.unlink()
     Check(root, "sd", True, True, "Missing")
     Check(root, "sd", False, True)
+
+    for enable, variant in ((False, "dual"), (True, "wb")):
+        profile = images / f"env-hsd-{variant}.txt"
+        expected = hsd + (writeback if enable else b"")
+        profile.write_bytes(expected)
+        WriteManifest(root)
+        for medium in ("nand", "sd"):
+            Check(root, medium, enable, False, screen="hsd")
+            Check(root, medium, enable, True, screen="hsd")
+            Check(root, medium, enable, True, "DRAM", screen="hsd")
+        profile.write_bytes(laowu + (writeback if enable else b""))
+        Check(root, "nand", enable, True, "SHA-256", screen="hsd")
+        WriteManifest(root)
+        Check(root, "nand", enable, True, "Unexpected boot profile", screen="hsd")
+        profile.write_bytes(hsd + (b"" if enable else writeback))
+        WriteManifest(root)
+        Check(root, "sd", enable, True, "Unexpected boot profile", screen="hsd")
+        profile.write_bytes(expected.replace(b"0.6", b"0.5"))
+        WriteManifest(root)
+        Check(root, "sd", enable, True, "Unexpected boot profile", screen="hsd")
+        profile.unlink()
 print("xfel preview, mailbox, DFU selection and pre-write failures passed")

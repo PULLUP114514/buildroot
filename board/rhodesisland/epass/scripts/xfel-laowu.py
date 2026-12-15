@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Flash an archived ePass laowu_dual set using the Mostima_ FEL mailbox."""
+"""Flash archived ePass Laowu or HSD dual-screen firmware using the Mostima_ FEL mailbox."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -11,21 +11,22 @@ import tempfile
 import time
 
 DFU = "1f3a:1010"
+SCREENS = {"laowu": "laowu_dual", "hsd": "hsd_dual"}
 FILES = {
     "nand": ("u-boot-sunxi-with-nand-spl.bin", "boot.itb", "rootfs_ubi.img"),
     "sd": ("u-boot-sunxi-with-spl.bin", "bootfs.vfat", "rootfs.ext4"),
 }
 
 
-def Environment(rev, writeback):
-    env = f"device_rev={rev}\nscreen=laowu_dual\n".encode()
+def Environment(rev, writeback, screen="laowu"):
+    env = f"device_rev={rev}\nscreen={SCREENS[screen]}\n".encode()
     if writeback:
         env += b"extracmd=sun4i_tcon.writeback=1\n"
     return env
 
 
-def Mailbox(medium, rev, writeback=False):
-    env = Environment(rev, writeback) + b"\0"
+def Mailbox(medium, rev, writeback=False, screen="laowu"):
+    env = Environment(rev, writeback, screen) + b"\0"
     # Flags zero: no user data wipe and no forced NAND scrub.
     return struct.pack("<8sBB2xI", b"Mostima_", 1 if medium == "nand" else 2,
                        0, len(env)) + env
@@ -58,6 +59,8 @@ def Main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("medium", choices=FILES)
     parser.add_argument("rev", choices=("0.1", "0.2", "0.3", "0.5", "0.6", "p0.1"))
+    parser.add_argument("--screen", choices=SCREENS, default="laowu",
+                        help="LCD panel for dual-screen mode (default: laowu)")
     parser.add_argument("--archive", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--writeback", action="store_true",
                         help="enable DEFE and DEBE experiments with a writeback archive")
@@ -66,14 +69,16 @@ def Main():
     root = args.archive.resolve()
     images = root / "images"
     names = FILES[args.medium]
-    if args.writeback:
-        profile = "env-laowu-wb.txt"
+    # Legacy Laowu software dual-screen archives may lack an environment file.
+    if args.screen == "hsd" or args.writeback:
+        variant = "wb" if args.writeback else "dual"
+        profile = f"env-{args.screen}-{variant}.txt"
         VerifyArchive(root, (profile,))
-        if (images / profile).read_bytes() != Environment("0.6", True):
-            raise SystemExit("Unexpected writeback profile in archive")
+        if (images / profile).read_bytes() != Environment("0.6", args.writeback, args.screen):
+            raise SystemExit(f"Unexpected boot profile in archive: {profile}")
     VerifyArchive(root, ("u-boot.bin", *names))
-    info = Mailbox(args.medium, args.rev, args.writeback)
-    print(f"target={args.medium} device_rev={args.rev} screen=laowu_dual "
+    info = Mailbox(args.medium, args.rev, args.writeback, args.screen)
+    print(f"target={args.medium} device_rev={args.rev} screen={SCREENS[args.screen]} "
           f"writeback={int(args.writeback)} flags=0")
     if args.flash:
         if not all(shutil.which(tool) for tool in ("xfel", "dfu-util")):
