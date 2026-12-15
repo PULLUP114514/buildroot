@@ -25,6 +25,12 @@ case "${1:-status}" in
             cat "$status" || exit 1
             sleep 0.1
         done
+        for name in defe_writeback debe_capture; do
+            attr=/sys/class/graphics/fb0/device/$name
+            [ -r "$attr" ] || continue
+            printf '%s ' "$name"
+            cat "$attr" || exit 1
+        done
         ;;
     *) echo "Usage: lcd-ddma [active|dual|status]" >&2; exit 2 ;;
 esac
