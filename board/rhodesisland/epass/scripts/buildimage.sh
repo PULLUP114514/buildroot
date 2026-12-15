@@ -1,4 +1,9 @@
 #!/bin/sh
+set -e
+
+# Match Buildroot's fakeroot environment in user namespaces without a mapped root.
+export FAKEROOTDONTTRYCHOWN=1
+
 cp board/rhodesisland/epass/scripts/ubinize-rootfs.cfg "${BINARIES_DIR}/ubinize-rootfs.cfg"
 cp board/rhodesisland/epass/scripts/gensdimage.py "${BINARIES_DIR}/gensdimage.py"
 cp board/rhodesisland/epass/scripts/kernel.its "${BINARIES_DIR}"
@@ -10,16 +15,17 @@ DTBS_SLOT_SIZE=1048576
 KERNEL_SLOT_SIZE=5242880
 
 cd "${BINARIES_DIR}"
-fakeroot sh -c "rm -r rootfs"
-fakeroot sh -c "rm ubi.img"
+fakeroot sh -c "rm -rf rootfs"
+rm -f ubi.img
 mkdir rootfs
 
 echo ============ start building NAND image ============
 
 echo "building rootfs..."
-fakeroot sh -c "tar xf rootfs.tar -C rootfs/"
+# Keep the ownership from the tar archive in the same fakeroot session.
 # -c 199 与 ubinize-rootfs.cfg 的 rootfs 卷 24MiB(199 LEB)匹配
-fakeroot sh -c 'mkfs.ubifs -x lzo -F -m 2048 -e 126976 -c 199 -o rootfs_ubifs.img -r rootfs' || exit 1
+fakeroot sh -c 'tar xf rootfs.tar -C rootfs/ &&
+    mkfs.ubifs -x lzo -F -m 2048 -e 126976 -c 199 -o rootfs_ubifs.img -r rootfs'
 fakeroot sh -c 'ubinize -o rootfs_ubi.img -m 2048 -p 131072 -O 2048 -s 2048 ubinize-rootfs.cfg -v' || exit 1
 
 echo "building DTBs and kernel FIT images..."
