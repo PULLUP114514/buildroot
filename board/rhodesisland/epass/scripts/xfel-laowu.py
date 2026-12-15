@@ -17,8 +17,15 @@ FILES = {
 }
 
 
-def Mailbox(medium, rev):
-    env = f"device_rev={rev}\nscreen=laowu_dual\n".encode() + b"\0"
+def Environment(rev, writeback):
+    env = f"device_rev={rev}\nscreen=laowu_dual\n".encode()
+    if writeback:
+        env += b"extracmd=sun4i_tcon.writeback=1\n"
+    return env
+
+
+def Mailbox(medium, rev, writeback=False):
+    env = Environment(rev, writeback) + b"\0"
     # Flags zero: no user data wipe and no forced NAND scrub.
     return struct.pack("<8sBB2xI", b"Mostima_", 1 if medium == "nand" else 2,
                        0, len(env)) + env
@@ -31,6 +38,8 @@ def VerifyArchive(root, names):
         manifest[name] = digest
     for name in names:
         path = root / "images" / name
+        if not path.is_file() or "images/" + name not in manifest:
+            raise SystemExit(f"Missing archived file or checksum: {name}")
         if hashlib.sha256(path.read_bytes()).hexdigest() != manifest.get("images/" + name):
             raise SystemExit(f"SHA-256 mismatch: {name}")
 
@@ -46,18 +55,26 @@ def WaitDfu():
 
 
 def Main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("medium", choices=FILES)
     parser.add_argument("rev", choices=("0.1", "0.2", "0.3", "0.5", "0.6", "p0.1"))
     parser.add_argument("--archive", type=Path, default=Path(__file__).resolve().parent)
+    parser.add_argument("--writeback", action="store_true",
+                        help="enable DEFE and DEBE experiments with a writeback archive")
     parser.add_argument("--flash", action="store_true", help="execute writes (default: preview only)")
     args = parser.parse_args()
     root = args.archive.resolve()
     images = root / "images"
     names = FILES[args.medium]
+    if args.writeback:
+        profile = "env-laowu-wb.txt"
+        VerifyArchive(root, (profile,))
+        if (images / profile).read_bytes() != Environment("0.6", True):
+            raise SystemExit("Unexpected writeback profile in archive")
     VerifyArchive(root, ("u-boot.bin", *names))
-    info = Mailbox(args.medium, args.rev)
-    print(f"target={args.medium} device_rev={args.rev} screen=laowu_dual flags=0")
+    info = Mailbox(args.medium, args.rev, args.writeback)
+    print(f"target={args.medium} device_rev={args.rev} screen=laowu_dual "
+          f"writeback={int(args.writeback)} flags=0")
     if args.flash:
         if not all(shutil.which(tool) for tool in ("xfel", "dfu-util")):
             raise SystemExit("Install xfel and dfu-util first")
