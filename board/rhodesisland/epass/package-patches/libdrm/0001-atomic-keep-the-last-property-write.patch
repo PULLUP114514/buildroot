@@ -1,0 +1,81 @@
+libdrm: keep the final write to each atomic property
+
+The ePass application batches overlay coordinates and alpha changes into
+one request. qsort can reorder equal keys on musl, and deleting one item
+per iteration leaves duplicates for runs longer than two. Use the index
+in the final request as a tie-breaker and compact each run in one pass.
+The request items are private to libdrm.
+
+--- a/xf86drmMode.c
++++ b/xf86drmMode.c
+@@ -1215,6 +1215,7 @@
+ 	uint32_t object_id;
+ 	uint32_t property_id;
+ 	uint64_t value;
++	uint32_t order;
+ };
+ 
+ struct _drmModeAtomicReq {
+@@ -1361,8 +1362,9 @@
+ 		return -1;
+ 	else if (first->object_id > second->object_id)
+ 		return 1;
+-	else
+-		return second->property_id - first->property_id;
++	if (first->property_id != second->property_id)
++		return first->property_id > second->property_id ? -1 : 1;
++	return (first->order > second->order) - (first->order < second->order);
+ }
+ 
+ drm_public int drmModeAtomicCommit(int fd, drmModeAtomicReqPtr req,
+@@ -1375,7 +1377,7 @@
+ 	uint32_t *props_ptr = NULL;
+ 	uint64_t *prop_values_ptr = NULL;
+ 	uint32_t last_obj_id = 0;
+-	uint32_t i;
++	uint32_t i, unique = 0;
+ 	int obj_idx = -1;
+ 	int ret = -1;
+ 
+@@ -1391,28 +1393,28 @@
+ 
+ 	memclear(atomic);
+ 
+-	/* Sort the list by object ID, then by property ID. */
++	/* qsort is not stable. Number the final request after any merges
++	 * and cursor changes so equal properties retain their write order.
++	 */
++	for (i = 0; i < sorted->cursor; i++)
++		sorted->items[i].order = i;
+ 	qsort(sorted->items, sorted->cursor, sizeof(*sorted->items),
+ 	      sort_req_list);
+ 
+-	/* Now the list is sorted, eliminate duplicate property sets. */
++	/* Keep only the last entry of each (object, property) group. */
+ 	for (i = 0; i < sorted->cursor; i++) {
++		if (i + 1 < sorted->cursor &&
++		    sorted->items[i].object_id == sorted->items[i + 1].object_id &&
++		    sorted->items[i].property_id == sorted->items[i + 1].property_id)
++			continue;
++
+ 		if (sorted->items[i].object_id != last_obj_id) {
+ 			atomic.count_objs++;
+ 			last_obj_id = sorted->items[i].object_id;
+ 		}
+-
+-		if (i == sorted->cursor - 1)
+-			continue;
+-
+-		if (sorted->items[i].object_id != sorted->items[i + 1].object_id ||
+-		    sorted->items[i].property_id != sorted->items[i + 1].property_id)
+-			continue;
+-
+-		memmove(&sorted->items[i], &sorted->items[i + 1],
+-			(sorted->cursor - i - 1) * sizeof(*sorted->items));
+-		sorted->cursor--;
++		sorted->items[unique++] = sorted->items[i];
+ 	}
++	sorted->cursor = unique;
+ 
+ 	objs_ptr = drmMalloc(atomic.count_objs * sizeof objs_ptr[0]);
+ 	if (!objs_ptr) {
