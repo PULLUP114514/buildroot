@@ -1,0 +1,299 @@
+diff --git a/drivers/gpu/drm/sun4i/sun4i_backend.c b/drivers/gpu/drm/sun4i/sun4i_backend.c
+index 59b407c..c0678ab 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_backend.c
++++ b/drivers/gpu/drm/sun4i/sun4i_backend.c
+@@ -1484,16 +1484,20 @@ void LaowuPalette(u32 *colors)
+ 	mutex_unlock(&debe_pal_lock);
+ }
+ 
++void LaowuBatteryDetach(void)
++{
++	mutex_lock(&bat_hwc_lock);
++	LaowuBatteryLcd = NULL;
++	memset(LaowuBackground, 0, sizeof(LaowuBackground));
++	mutex_unlock(&bat_hwc_lock);
++}
++
+ void LaowuPalLayer(struct sunxi_engine *engine, struct fb_info *info)
+ {
+ 	struct regmap *regs = engine->regs;
+ 	u32 addr;
+ 
+ 	if (!info) {
+-		mutex_lock(&bat_hwc_lock);
+-		LaowuBatteryLcd = NULL;
+-		memset(LaowuBackground, 0, sizeof(LaowuBackground));
+-		mutex_unlock(&bat_hwc_lock);
+ 		regmap_write(regs, SUN4I_BACKEND_MODCTL_REG, 0);
+ 		sun4i_backend_commit(engine);
+ 		return;
+@@ -1612,6 +1616,13 @@ static void debe_palette_fini(struct sun4i_backend *backend)
+ 	mutex_unlock(&debe_pal_lock);
+ }
+ 
++int Sun4iBackendStart(struct sunxi_engine *engine)
++{
++	return regmap_write(engine->regs, SUN4I_BACKEND_MODCTL_REG,
++			    SUN4I_BACKEND_MODCTL_DEBE_EN |
++			    SUN4I_BACKEND_MODCTL_START_CTL);
++}
++
+ static int sun4i_backend_bind(struct device *dev, struct device *master,
+ 			      void *data)
+ {
+@@ -1622,7 +1633,7 @@ static int sun4i_backend_bind(struct device *dev, struct device *master,
+ 	const struct sun4i_backend_quirks *quirks;
+ 	struct resource *res;
+ 	void __iomem *regs;
+-	bool live_scanout;
++	bool live_scanout, lcd_only = false;
+ 	int i, ret;
+ 
+ 	backend = devm_kzalloc(dev, sizeof(*backend), GFP_KERNEL);
+@@ -1634,6 +1645,7 @@ static int sun4i_backend_bind(struct device *dev, struct device *master,
+ 					     "srgn,live-scanout");
+ #ifdef LAOWU_DUAL
+ 	backend->dual = of_property_read_bool(dev->of_node, "srgn,dual-display");
++	lcd_only = LaowuUseLcdOnly(dev);
+ #endif
+ 	backend->yflip = of_property_read_bool(dev->of_node,
+ 					       "srgn,scanout-yflip");
+@@ -1733,7 +1745,7 @@ static int sun4i_backend_bind(struct device *dev, struct device *master,
+ 		srgn_panic_init(dev, drm->dev, backend, regs);
+ 
+ 	quirks = of_device_get_match_data(dev);
+-	if (!live_scanout) {
++	if (!live_scanout || lcd_only) {
+ 		/*
+ 		 * Many of the backend's layer configuration registers have
+ 		 * undefined default values. This poses a risk as we use
+@@ -1748,10 +1760,11 @@ static int sun4i_backend_bind(struct device *dev, struct device *master,
+ 			     SUN4I_BACKEND_REGBUFFCTL_REG,
+ 			     SUN4I_BACKEND_REGBUFFCTL_AUTOLOAD_DIS);
+ 
+-		/* Enable the backend */
+-		regmap_write(backend->engine.regs, SUN4I_BACKEND_MODCTL_REG,
+-			     SUN4I_BACKEND_MODCTL_DEBE_EN |
+-			     SUN4I_BACKEND_MODCTL_START_CTL);
++		/* Keep the register interface available, but leave MODCTL
++		 * cleared until a failed LCD probe actually needs DEBE.
++		 */
++		if (!lcd_only)
++			Sun4iBackendStart(&backend->engine);
+ 
+ 		/* Set output selection if needed */
+ 		if (quirks->needs_output_muxing)
+diff --git a/drivers/gpu/drm/sun4i/sun4i_backend.h b/drivers/gpu/drm/sun4i/sun4i_backend.h
+index 4d05637..fd8f3b2 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_backend.h
++++ b/drivers/gpu/drm/sun4i/sun4i_backend.h
+@@ -206,6 +206,7 @@ engine_to_sun4i_backend(struct sunxi_engine *engine)
+ 	return container_of(engine, struct sun4i_backend, engine);
+ }
+ 
++int Sun4iBackendStart(struct sunxi_engine *engine);
+ void sun4i_backend_layer_enable(struct sun4i_backend *backend,
+ 				int layer, bool enable);
+ bool sun4i_backend_format_is_supported(uint32_t fmt, uint64_t modifier);
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.c b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+index 67205c6..7410a7f 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -212,7 +212,8 @@ void sun4i_tcon_enable_vblank(struct sun4i_tcon *tcon, bool enable)
+ 		SUN4I_TCON_GINT0_TCON0_TRI_FINISH_ENABLE;
+ 
+ 	if (enable)
+-		val = tcon->lcd ? SUN4I_TCON_GINT0_VBLANK_ENABLE(0) : mask;
++		val = (tcon->lcd || tcon->lcd_only) ?
++			SUN4I_TCON_GINT0_VBLANK_ENABLE(0) : mask;
+ 
+ 	regmap_update_bits(tcon->regs, SUN4I_TCON_GINT0_REG, mask, val);
+ }
+@@ -803,7 +804,7 @@ static int sun4i_tcon_init_clocks(struct device *dev,
+ 	}
+ 	clk_prepare_enable(tcon->sclk0);
+ 
+-	if (tcon->quirks->has_channel_1) {
++	if (tcon->quirks->has_channel_1 && !tcon->lcd_only) {
+ 		tcon->sclk1 = devm_clk_get(dev, "tcon-ch1");
+ 		if (IS_ERR(tcon->sclk1)) {
+ 			dev_err(dev, "Couldn't get the TCON channel 1 clock\n");
+@@ -879,6 +880,8 @@ static int sun4i_tcon_init_regmap(struct device *dev,
+ 		/* Disable IO lines and set them to tristate */
+ 		regmap_write(tcon->regs, SUN4I_TCON0_IO_TRI_REG, ~0);
+ 		regmap_write(tcon->regs, SUN4I_TCON1_IO_TRI_REG, ~0);
++		if (tcon->lcd_only)
++			regmap_write(tcon->regs, SUN4I_TCON1_CTL_REG, 0);
+ 	}
+ 
+ 	return 0;
+@@ -1130,6 +1133,15 @@ static bool LaowuWriteback;
+ module_param_named(writeback, LaowuWriteback, bool, 0444);
+ MODULE_PARM_DESC(writeback, "Enable experimental RGB dual display writeback");
+ 
++static bool LcdOnly;
++module_param_named(lcd_only, LcdOnly, bool, 0444);
++MODULE_PARM_DESC(lcd_only, "Use DEFE and DDMA for LCD only on dual RGB boards");
++
++bool LaowuUseLcdOnly(struct device *dev)
++{
++	return LcdOnly && of_property_read_bool(dev->of_node, "srgn,dual-display");
++}
++
+ static bool LcdFallback;
+ module_param_named(lcd_fallback, LcdFallback, bool, 0444);
+ MODULE_PARM_DESC(lcd_fallback, "LCD DMA stalled, using DEBE for LCD only");
+@@ -1138,36 +1150,52 @@ static int StartDualLcd(struct sun4i_tcon *tcon, struct sunxi_engine *engine)
+ {
+ 	struct sun4i_backend *backend = engine_to_sun4i_backend(engine);
+ 	struct device *dev = tcon->dev;
++	bool stalled = false;
+ 	int ret;
+ 
+ 	if (!backend->dual)
+ 		return -EINVAL;
+ 	LcdFallback = false;
+-	tcon->tv_parent = devm_clk_get(dev, "tv-2x");
+-	if (IS_ERR(tcon->tv_parent))
+-		return PTR_ERR(tcon->tv_parent);
++	if (!tcon->lcd_only) {
++		tcon->tv_parent = devm_clk_get(dev, "tv-2x");
++		if (IS_ERR(tcon->tv_parent))
++			return PTR_ERR(tcon->tv_parent);
++	}
++	/* TCON0 has its own PLL mux. LaowuStart checks 216 MHz before
++	 * programming the /9 dot clock and starting the LCD request probe.
++	 */
+ 	ret = clk_set_rate_exclusive(tcon->sclk0, 216000000);
+ 	if (ret)
+ 		return ret;
+-	ret = clk_set_rate_exclusive(tcon->tv_parent, 27000000);
+-	if (ret)
+-		goto pll;
++	if (tcon->tv_parent) {
++		ret = clk_set_rate_exclusive(tcon->tv_parent, 27000000);
++		if (ret)
++			goto pll;
++	}
+ 	ret = LaowuStart(to_platform_device(dev), tcon->base, &tcon->lcd);
+-	if (ret)
++	if (ret) {
++		stalled = ret == -ENOLINK;
+ 		goto parent;
++	}
+ 	ret = clk_prepare_enable(tcon->dclk);
+ 	if (!ret)
+ 		return 0;
+ 	LaowuStop(tcon->lcd);
+ 	tcon->lcd = NULL;
+ parent:
+-	clk_rate_exclusive_put(tcon->tv_parent);
++	if (tcon->tv_parent)
++		clk_rate_exclusive_put(tcon->tv_parent);
+ pll:
+ 	clk_rate_exclusive_put(tcon->sclk0);
+-	if (ret == -ENOLINK) {
++	if (stalled) {
+ 		/* DDMA is already stopped. TV and CSC have not been enabled.
+ 		 * Register the normal hardware planes and let DRM set TCON0.
+ 		 */
++		if (tcon->lcd_only) {
++			ret = Sun4iBackendStart(engine);
++			if (ret)
++				return ret;
++		}
+ 		backend->dual = false;
+ 		LcdFallback = true;
+ 		dev_warn(dev, "LCD DDMA stalled, using DEBE for LCD only (TV off)\n");
+@@ -1178,19 +1206,28 @@ pll:
+ 
+ static void StopDualLcd(struct sun4i_tcon *tcon)
+ {
++	LaowuBatteryDetach();
+ 	clk_disable_unprepare(tcon->dclk);
+ 	LaowuStop(tcon->lcd);
+ 	tcon->lcd = NULL;
+-	clk_rate_exclusive_put(tcon->tv_parent);
++	if (tcon->tv_parent)
++		clk_rate_exclusive_put(tcon->tv_parent);
+ 	clk_rate_exclusive_put(tcon->sclk0);
+ }
+ 
+-static int StartDualTv(struct sun4i_tcon *tcon, struct sunxi_engine *engine)
++static int StartDrmOutputs(struct sun4i_tcon *tcon, struct sunxi_engine *engine)
+ {
+ 	struct drm_display_mode mode = {};
+ 	struct device *dev = tcon->dev;
+ 	int ret;
+ 
++	if (tcon->lcd_only) {
++		LaowuFeInit(tcon);
++		dev_info(dev, "LCD only fb%d 24 MHz DDMA, DEBE and TV off\n",
++			 tcon->lcd->node);
++		return 0;
++	}
++
+ 	ret = LaowuPalInit(tcon, &mode);
+ 	if (ret)
+ 		return ret;
+@@ -1230,6 +1267,11 @@ encoder:
+ 
+ static void LaowuDualStop(struct sun4i_tcon *tcon)
+ {
++	if (tcon->lcd_only) {
++		LaowuFeExit(tcon);
++		StopDualLcd(tcon);
++		return;
++	}
+ 	if (LaowuWriteback) {
+ 		LaowuFeExit(tcon);
+ 		LaowuCaptureExit(tcon);
+@@ -1272,6 +1314,11 @@ static int sun4i_tcon_bind(struct device *dev, struct device *master,
+ 	tcon->quirks = of_device_get_match_data(dev);
+ 	live_scanout = of_property_read_bool(dev->of_node,
+ 					     "srgn,live-scanout");
++#ifdef LAOWU_DUAL
++	tcon->lcd_only = LaowuUseLcdOnly(dev);
++	if (tcon->lcd_only)
++		live_scanout = false;
++#endif
+ 
+ 	tcon->lcd_rst = devm_reset_control_get(dev, "lcd");
+ 	if (IS_ERR(tcon->lcd_rst)) {
+@@ -1456,9 +1503,9 @@ static int sun4i_tcon_bind(struct device *dev, struct device *master,
+ 
+ #ifdef LAOWU_DUAL
+ 	if (tcon->lcd) {
+-		ret = StartDualTv(tcon, engine);
++		ret = StartDrmOutputs(tcon, engine);
+ 		if (ret) {
+-			dev_err(dev, "dual display setup failed: %d\n", ret);
++			dev_err(dev, "display setup failed: %d\n", ret);
+ 			goto err_free_dotclock;
+ 		}
+ 	}
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.h b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+index 91a7cec..27a5352 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.h
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+@@ -238,6 +238,7 @@ struct sun4i_tcon_quirks {
+ };
+ 
+ struct sun4i_tcon {
++	bool lcd_only;
+ 	struct LaowuCapture *capture;
+ 	struct LaowuScaler *scaler;
+ 	void __iomem			*base;
+diff --git a/drivers/gpu/drm/sun4i/suniv_dual.h b/drivers/gpu/drm/sun4i/suniv_dual.h
+index ca7fc8a..7046012 100644
+--- a/drivers/gpu/drm/sun4i/suniv_dual.h
++++ b/drivers/gpu/drm/sun4i/suniv_dual.h
+@@ -15,6 +15,8 @@ struct LaowuScaler;
+ struct LaowuJob;
+ struct drm_plane_state;
+ 
++bool LaowuUseLcdOnly(struct device *dev);
++void LaowuBatteryDetach(void);
+ int LaowuFeProgram(struct sun4i_frontend *fe, const struct LaowuJob *j);
+ void LaowuFeInit(struct sun4i_tcon *tcon);
+ void LaowuFeExit(struct sun4i_tcon *tcon);
