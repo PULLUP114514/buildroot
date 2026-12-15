@@ -135,12 +135,20 @@ echo ============ start building SD Card image ============
 python3 gensdimage.py
 
 # Keep the normal SD / DFU defaults. Only replace files in the copy's p1.
-echo "building sd_laowu_dma.img..."
-cp --sparse=always sd_image.img sd_laowu_dma.img.tmp
-test_boot="sd_laowu_dma.img.tmp@@1048576"
-sed 's/^screen=.*/screen=laowu_dma/' env.txt > env-laowu-dma.txt
-grep -qx 'screen=laowu_dma' env-laowu-dma.txt
-"${HOST_DIR}/bin/mcopy" -o -i "$test_boot" env-laowu-dma.txt ::env.txt
+BuildLaowuImage() {
+    variant="$1"
+    target="sd_laowu_${variant}.img"
+    echo "building ${target}..."
+    cp --sparse=always sd_image.img "${target}.tmp"
+    test_boot="${target}.tmp@@1048576"
+    config="env-laowu-${variant}.txt"
+    sed "s/^screen=.*/screen=laowu_${variant}/" env.txt > "$config"
+    grep -qx "screen=laowu_${variant}" "$config"
+    "${HOST_DIR}/bin/mcopy" -o -i "$test_boot" "$config" ::env.txt
+    "${HOST_DIR}/bin/mcopy" -o -i "$test_boot" "README-laowu-${variant}.txt" ::README.txt
+    mv -f "${target}.tmp" "$target"
+}
+
 cat > README-laowu-dma.txt << 'EOF'
 Laowu ST7701 RGB565 DDMA test / Laowu 屏专用 DMA 实验镜像
 
@@ -152,8 +160,20 @@ Set screen=laowu and reboot to restore the regular DE and DRM interface.
 请先核对 env.txt 的板号，默认 0.6。实验模式下启动后应显示彩条。
 串口运行 lcd-ddma status 检查取数。改回 screen=laowu 后重启恢复原界面。
 EOF
-"${HOST_DIR}/bin/mcopy" -o -i "$test_boot" README-laowu-dma.txt ::README.txt
-mv -f sd_laowu_dma.img.tmp sd_laowu_dma.img
+cat > README-laowu-dual.txt << 'EOF'
+Laowu LCD + PAL TV OUT / 双屏异显实验镜像
+
+Check device_rev in env.txt before boot. Default is 0.6. Do not add ext=cvbs.
+LCD runs the regular DRM application via software composition and DDMA.
+TV OUT uses PAL 576i for the RhodeIsland ePass basic terminal.
+From a serial shell run lcd-ddma status, then echo '?6*7' > /run/tv-basic.in
+To restore normal LCD operation set screen=laowu and reboot.
+
+请核对 env.txt 中的板号，默认 0.6。请勿叠加 ext=cvbs。
+LCD 启动原应用，电视显示 BASIC。原硬件合成模式可改回 screen=laowu。
+EOF
+BuildLaowuImage dma
+BuildLaowuImage dual
 
 rm ubinize-rootfs.cfg
 rm -f rootfs_ubifs.img
