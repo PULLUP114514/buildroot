@@ -1,0 +1,36 @@
+#!/bin/sh
+# Keep S01app and the serial console independent of TV probe timing.
+pidfile=/run/tv-basic.pid
+program=/usr/bin/tv-basic
+
+case "$1" in
+    start)
+        /usr/sbin/lcd-ddma dual || exit 0
+        [ -x "$program" ] || exit 1
+        if [ -s "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+            exit 0
+        fi
+        (
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+                if [ -c /dev/fb1 ]; then
+                    exec "$program" </dev/null >/dev/null 2>/dev/kmsg
+                fi
+                sleep 1
+            done
+            echo "tv-basic: missing /dev/fb1, check dual display probe" >/dev/kmsg
+            exit 1
+        ) &
+        echo "$!" > "$pidfile"
+        ;;
+    stop)
+        if [ -s "$pidfile" ]; then
+            kill "$(cat "$pidfile")" 2>/dev/null || :
+            rm -f "$pidfile" /run/tv-basic.in
+        fi
+        ;;
+    restart)
+        "$0" stop
+        "$0" start
+        ;;
+    *) echo "Usage: $0 {start|stop|restart}" >&2; exit 2 ;;
+esac

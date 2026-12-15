@@ -1,16 +1,24 @@
 #!/bin/sh
-# Test the selected DT profile even if probe failed or is still deferred.
-compat=/proc/device-tree/soc/lcd-controller@1c0c000/compatible
-if [ ! -r "$compat" ] || [ "$(tr '\000' '\n' < "$compat" | head -n 1)" != "srgn,suniv-laowu-ddma" ]; then
-    [ "$1" = active ] || echo "laowu_dma is not selected" >&2
-    exit 1
-fi
+# "active" is the bars-only profile and must never suppress dual DRM startup.
+tcon=/proc/device-tree/soc/lcd-controller@1c0c000
 case "${1:-status}" in
-    active) exit 0 ;;
+    dual) test -e "$tcon/srgn,dual-display" ;;
+    active)
+        [ -r "$tcon/compatible" ] &&
+            [ "$(tr '\000' '\n' < "$tcon/compatible" | head -n 1)" = srgn,suniv-laowu-ddma ]
+        ;;
     status)
-        status=/sys/class/graphics/fb0/device/scanout
+        if "$0" dual; then
+            status=/sys/class/graphics/fb0/scanout
+            cat /proc/fb
+        elif "$0" active; then
+            status=/sys/class/graphics/fb0/device/scanout
+        else
+            echo "laowu_dma or laowu_dual required" >&2
+            exit 1
+        fi
         if [ ! -r "$status" ]; then
-            echo "laowu_dma selected, scanout unavailable (check dmesg)" >&2
+            echo "DDMA scanout unavailable (check dmesg)" >&2
             exit 1
         fi
         for sample in 1 2 3 4 5; do
@@ -18,5 +26,5 @@ case "${1:-status}" in
             sleep 0.1
         done
         ;;
-    *) echo "Usage: lcd-ddma [active|status]" >&2; exit 2 ;;
+    *) echo "Usage: lcd-ddma [active|dual|status]" >&2; exit 2 ;;
 esac
