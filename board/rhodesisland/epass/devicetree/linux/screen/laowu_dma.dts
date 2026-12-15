@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR X11)
+#include "laowu.dts"
+#include <dt-bindings/dma/sun4i-a10.h>
+
+/ {
+	fragment@4 {
+		target = <&tcon0>;
+		__overlay__ {
+			compatible = "srgn,suniv-laowu-ddma";
+			srgn,panel-init = <&st7701initseq>;
+			dmas = <&dma SUN4I_DMA_DEDICATED 2>;
+			dma-names = "lcd";
+			assigned-clock-rates = <288000000>;
+		};
+	};
+
+	fragment@5 {
+		target = <&de>;
+		__overlay__ { status = "disabled"; };
+	};
+
+	fragment@6 {
+		target = <&fe0>;
+		__overlay__ { status = "disabled"; };
+	};
+
+	fragment@7 {
+		target = <&be0>;
+		__overlay__ { status = "disabled"; };
+	};
+
+	fragment@8 {
+		target = <&panel>;
+		__overlay__ { status = "disabled"; };
+	};
+};
