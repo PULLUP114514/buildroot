@@ -13,6 +13,7 @@ log() {
 }
 
 wait_for_app() {
+    /usr/sbin/lcd-ddma active && return 0
     while ! pidof app_360 > /dev/null 2>&1 \
         && ! pidof app_720 > /dev/null 2>&1 \
         && ! pidof quick_start > /dev/null 2>&1; do

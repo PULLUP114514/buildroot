@@ -1,0 +1,22 @@
+#!/bin/sh
+# Test the selected DT profile even if probe failed or is still deferred.
+compat=/proc/device-tree/soc/lcd-controller@1c0c000/compatible
+if [ ! -r "$compat" ] || [ "$(tr '\000' '\n' < "$compat" | head -n 1)" != "srgn,suniv-laowu-ddma" ]; then
+    [ "$1" = active ] || echo "laowu_dma is not selected" >&2
+    exit 1
+fi
+case "${1:-status}" in
+    active) exit 0 ;;
+    status)
+        status=/sys/class/graphics/fb0/device/scanout
+        if [ ! -r "$status" ]; then
+            echo "laowu_dma selected, scanout unavailable (check dmesg)" >&2
+            exit 1
+        fi
+        for sample in 1 2 3 4 5; do
+            cat "$status" || exit 1
+            sleep 0.1
+        done
+        ;;
+    *) echo "Usage: lcd-ddma [active|status]" >&2; exit 2 ;;
+esac

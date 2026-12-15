@@ -131,6 +131,11 @@ supervise() {
 
 case "$1" in
     start)
+        if /usr/sbin/lcd-ddma active; then
+            log "laowu_dma test: skipping DRM apps, use lcd-ddma status"
+            remount_sd || :
+            exit 0
+        fi
         supervise &
         echo $! > "$PIDFILE"
         ;;
