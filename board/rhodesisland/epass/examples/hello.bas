@@ -1,0 +1,4 @@
+10 CLS
+20 PRINT "Hello, ePass!"
+30 PRINT 6*7
+RUN

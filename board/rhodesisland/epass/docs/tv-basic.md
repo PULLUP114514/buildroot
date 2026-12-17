@@ -4,6 +4,14 @@ tv-basic 只映射标识为 epass-tv 的 /dev/fb1（PAL 720×576、RGB565），�
 
 也可以在串口 shell 将命令写入运行时 FIFO，保留原串口登录。引号内的字符会保留大小写。
 
+在空白终端试跑 [hello.bas](../examples/hello.bas)，电视会显示问候语和 42。
+
+```sh
+printf '10 CLS\n20 PRINT "Hello, ePass!"\n30 PRINT 6*7\nRUN\n' > /run/tv-basic.in
+```
+
+下面的示例演示变量和程序列表。
+
 ```sh
 printf '10 LET A=7\n20 PRINT "Hello ePass"\n30 PRINT A*6\nLIST\nRUN\n' > /run/tv-basic.in
 ```
