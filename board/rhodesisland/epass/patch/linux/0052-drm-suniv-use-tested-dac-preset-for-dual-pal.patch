@@ -1,0 +1,76 @@
+--- a/drivers/gpu/drm/sun4i/sun4i_tv.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tv.c
+@@ -182,7 +182,7 @@
+ };
+ 
+ struct sun4i_tv_quirks {
+-	bool	suniv_dac;
++	u32	suniv_dac0; /* Full DAC0 value, zero for the A10 frontend */
+ };
+ 
+ struct sun4i_tv {
+@@ -395,7 +395,7 @@
+ 	const struct tv_mode *tv_mode = sun4i_tv_find_tv_by_mode(mode);
+ 
+ 	/* Enable and map the DAC to the output */
+-	if (!tv->quirks->suniv_dac)
++	if (!tv->quirks->suniv_dac0)
+ 		regmap_update_bits(tv->regs, SUN4I_TVE_EN_REG,
+ 				   SUN4I_TVE_EN_DAC_MAP_MASK,
+ 				   SUN4I_TVE_EN_DAC_MAP(0, 1) |
+@@ -413,11 +413,9 @@
+ 		     SUN4I_TVE_CFG0_CORE_CONTROL_54M);
+ 
+ 	/* Configure the DAC for a composite output */
+-	if (tv->quirks->suniv_dac)
++	if (tv->quirks->suniv_dac0)
+ 		regmap_write(tv->regs, SUN4I_TVE_DAC0_REG,
+-			     SUN4I_TVE_DAC0_DAC_EN(0) |
+-			     SUNIV_TVE_DAC0_AMPLITUDE(0x1c) |
+-			     SUNIV_TVE_DAC0_INTERNAL_DAC_37_5_OHMS);
++			     tv->quirks->suniv_dac0);
+ 	else
+ 		regmap_write(tv->regs, SUN4I_TVE_DAC0_REG,
+ 			     SUN4I_TVE_DAC0_DAC_EN(0) |
+@@ -451,7 +449,7 @@
+ 		     SUN4I_TVE_LEVEL_BLANK(tv_mode->video_levels->blank) |
+ 		     SUN4I_TVE_LEVEL_BLACK(tv_mode->video_levels->black));
+ 
+-	if (!tv->quirks->suniv_dac)
++	if (!tv->quirks->suniv_dac0)
+ 		regmap_write(tv->regs, SUN4I_TVE_DAC1_REG,
+ 			     SUN4I_TVE_DAC1_AMPLITUDE(0, 0x18) |
+ 			     SUN4I_TVE_DAC1_AMPLITUDE(1, 0x18) |
+@@ -696,11 +694,21 @@
+ };
+ 
+ static const struct sun4i_tv_quirks suniv_f1c100s_tv_quirks = {
+-	.suniv_dac = true,
++	.suniv_dac0 = SUN4I_TVE_DAC0_DAC_EN(0) |
++		      SUNIV_TVE_DAC0_AMPLITUDE(0x1c) |
++		      SUNIV_TVE_DAC0_INTERNAL_DAC_37_5_OHMS,
+ };
+ 
+ #ifdef LAOWU_DUAL
+-/* Reuse the suniv DAC settings without exposing a second DRM connector. */
++/*
++ * The ePass 0.6 PAL receiver fails to lock with 0x03380001. Use the
++ * complete F1C TVE preset tested on the board. The extra analog bits
++ * are undocumented, so keep this local to the dual-display path.
++ */
++static const struct sun4i_tv_quirks epass_pal_tv_quirks = {
++	.suniv_dac0 = 0x433810a1,
++};
++
+ int LaowuPalInit(struct sun4i_tcon *tcon, struct drm_display_mode *mode)
+ {
+ 	struct device *dev = tcon->dev;
+@@ -741,7 +749,7 @@
+ 		clk_disable_unprepare(tcon->tv_bus);
+ 		return ret;
+ 	}
+-	tv->quirks = &suniv_f1c100s_tv_quirks;
++	tv->quirks = &epass_pal_tv_quirks;
+ 	strscpy(mode->name, "PAL", sizeof(mode->name));
+ 	sun4i_tv_mode_to_drm_mode(sun4i_tv_find_tv_by_mode(mode), mode);
+ 	drm_mode_set_crtcinfo(mode, CRTC_INTERLACE_HALVE_V);
