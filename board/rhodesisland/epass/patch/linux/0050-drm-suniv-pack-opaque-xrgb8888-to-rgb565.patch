@@ -1,0 +1,116 @@
+--- /dev/null
++++ b/drivers/gpu/drm/sun4i/suniv_pack.h
+@@ -0,0 +1,67 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SUNIV_PACK_H
++#define SUNIV_PACK_H
++
++static inline u16 SunivPixel565(u32 rgb)
++{
++	return ((rgb >> 8) & 0xf800) | ((rgb >> 5) & 0x07e0) |
++	       ((rgb >> 3) & 0x001f);
++}
++
++#if defined(__arm__) && defined(__ARMEL__) && !defined(__thumb__) && \
++	(defined(__ARM_ARCH_5TE__) || defined(__ARM_ARCH_5TEJ__))
++/*
++ * After the first AND, R[7:3] occupies bits 20:16 and B[7:3] bits 4:0.
++ * ORR with LSR #5 places a copy of R in bits 15:11 and drops the extra
++ * B. Insert G[7:2] at 10:5. Remove the original R with BIC for the low
++ * pixel and with the final LSL for the high pixel.
++ */
++#define SUNIV_PACK_PIXEL(reg)						\
++	"and ip, %[rb], " #reg ", lsr #3\n\t"				\
++	"and " #reg ", " #reg ", #0xfc00\n\t"				\
++	"orr ip, ip, ip, lsr #5\n\t"					\
++	"orr " #reg ", ip, " #reg ", lsr #5\n\t"
++
++#define SUNIV_PACK_PAIR(lo, hi)						\
++	SUNIV_PACK_PIXEL(lo)						\
++	SUNIV_PACK_PIXEL(hi)						\
++	"bic " #lo ", " #lo ", #0x1f0000\n\t"				\
++	"orr " #lo ", " #lo ", " #hi ", lsl #16\n\t"
++#endif
++
++/* Opaque XRGB8888 span. src is word aligned, dst is halfword aligned. */
++static inline void SunivPack565(u16 *dst, const u32 *src, unsigned int n)
++{
++#ifdef SUNIV_PACK_PAIR
++	if (n && ((unsigned long)dst & 2)) {
++		*dst++ = SunivPixel565(*src++);
++		n--;
++	}
++	if (n >= 8) {
++		unsigned int blocks = n >> 3;
++
++		/* One WC read burst, four packed words. Never read past n. */
++		asm volatile(
++			"1: ldmia %[src]!, {r3-r10}\n\t"
++			SUNIV_PACK_PAIR(r3, r4)
++			SUNIV_PACK_PAIR(r5, r6)
++			SUNIV_PACK_PAIR(r7, r8)
++			SUNIV_PACK_PAIR(r9, r10)
++			"subs %[blocks], %[blocks], #1\n\t"
++			"stmia %[dst]!, {r3, r5, r7, r9}\n\t"
++			"bne 1b"
++			: [dst] "+&r" (dst), [src] "+&r" (src),
++			  [blocks] "+&r" (blocks)
++			: [rb] "r" (0x001f001fU)
++			: "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10",
++			  "ip", "cc", "memory");
++		n &= 7;
++	}
++#undef SUNIV_PACK_PAIR
++#undef SUNIV_PACK_PIXEL
++#endif
++	while (n--)
++		*dst++ = SunivPixel565(*src++);
++}
++
++#endif
+--- a/drivers/gpu/drm/sun4i/suniv_scaler.h
++++ b/drivers/gpu/drm/sun4i/suniv_scaler.h
+@@ -2,6 +2,7 @@
+ #ifndef SUNIV_SCALER_H
+ #define SUNIV_SCALER_H
+ #include "suniv_pixels.h"
++#include "suniv_pack.h"
+ 
+ /* NV12 input addresses and pitches are bytes on the DE bus. */
+ struct LaowuJob {
+@@ -41,32 +42,16 @@
+ {
+ 	unsigned int i;
+ 
+-	/* WC memory is slow for individual ARM926 loads. Fetch complete
+-	 * groups through memcpy (burst loads), including clipped scanlines
+-	 * only up to their right edge. Skip blending for opaque video.
+-	 */
+ 	if (opacity == 255) {
+-		while (n >= 32) {
+-			u32 block[32];
+-
+-			memcpy(block, src, sizeof(block));
+-			for (i = 0; i < 32; i++) {
+-				u32 rgb = block[i];
+-
+-				dst[i] = ((rgb >> 8) & 0xf800) |
+-					 ((rgb >> 5) & 0x7e0) | ((rgb >> 3) & 31);
+-			}
+-			src += 32;
+-			dst += 32;
+-			n -= 32;
+-		}
++		SunivPack565(dst, src, n);
++		return;
+ 	}
+ 	for (i = 0; i < n; i++) {
+ 		u32 rgb = src[i];
+ 		u16 color = ((rgb >> 8) & 0xf800) | ((rgb >> 5) & 0x7e0) |
+ 			    ((rgb >> 3) & 31);
+ 
+-		dst[i] = opacity == 255 ? color : LaowuMix(dst[i], color, opacity);
++		dst[i] = LaowuMix(dst[i], color, opacity);
+ 	}
+ }
+ #endif
