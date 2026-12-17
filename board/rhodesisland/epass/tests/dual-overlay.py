@@ -38,6 +38,12 @@ def CheckPanel(tree, original, screen):
     assert Cells("tcon0", "srgn,tv-encoder") == Cells("tve0", "phandle")
     assert Cells("tcon0", "dmas") == Cells("dma", "phandle") + " 1 2"
     assert Cells("tcon0", "assigned-clock-rates") == "216000000"
+    if screen == "hsd":
+        assert Cells("tcon0", "srgn,ddma-clock-div") == "14"
+    else:
+        assert "srgn,ddma-clock-div" not in Props("tcon0")
+    assert "srgn,ddma-clock-div" not in check_output(
+        ["fdtget", "-p", original, Node("tcon0")], text=True).splitlines()
     assert Read(tree, Node("tcon0"), "clock-names") == "ahb tcon-ch0 tcon-ch1 tv-bus tv-2x"
 
 

@@ -1,0 +1,121 @@
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.h
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+@@ -239,6 +239,7 @@
+ 
+ struct sun4i_tcon {
+ 	bool lcd_only;
++	u32 lcd_div;
+ 	struct LaowuCapture *capture;
+ 	struct LaowuScaler *scaler;
+ 	void __iomem			*base;
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -1156,13 +1156,21 @@
+ 	if (!backend->dual)
+ 		return -EINVAL;
+ 	LcdFallback = false;
++	tcon->lcd_div = tcon->lcd_only ? 14 : 9;
+ 	if (!tcon->lcd_only) {
++		/* Change only the LCD dot clock, never the PLL shared with PAL. */
++		if (of_find_property(dev->of_node, "srgn,ddma-clock-div", NULL)) {
++			ret = of_property_read_u32(dev->of_node, "srgn,ddma-clock-div",
++						   &tcon->lcd_div);
++			if (ret || (tcon->lcd_div != 9 && tcon->lcd_div != 14))
++				return -EINVAL;
++		}
+ 		tcon->tv_parent = devm_clk_get(dev, "tv-2x");
+ 		if (IS_ERR(tcon->tv_parent))
+ 			return PTR_ERR(tcon->tv_parent);
+ 	}
+ 	/* TCON0 has its own PLL mux. LaowuStart checks 216 MHz before
+-	 * programming the /9 dot clock and starting the LCD request probe.
++	 * programming the dot clock and starting the LCD request probe.
+ 	 */
+ 	ret = clk_set_rate_exclusive(tcon->sclk0, 216000000);
+ 	if (ret)
+@@ -1172,7 +1180,7 @@
+ 		if (ret)
+ 			goto pll;
+ 	}
+-	ret = LaowuStart(to_platform_device(dev), tcon->base, tcon->lcd_only,
++	ret = LaowuStart(to_platform_device(dev), tcon->base, tcon->lcd_div,
+ 			  &tcon->lcd);
+ 	if (ret) {
+ 		stalled = ret == -ENOLINK;
+@@ -1235,7 +1243,7 @@
+ 	sun4i_tcon1_mode_set(tcon, &mode);
+ 	if (clk_get_rate(tcon->tv_parent) != 27000000 ||
+ 	    clk_get_rate(tcon->sclk1) != 13500000 ||
+-	    (readl(tcon->base + SUN4I_TCON0_DCLK_REG) & 127) != 9) {
++	    (readl(tcon->base + SUN4I_TCON0_DCLK_REG) & 127) != tcon->lcd_div) {
+ 		ret = -ERANGE;
+ 		goto encoder;
+ 	}
+@@ -1256,8 +1264,9 @@
+ 		LaowuCaptureInit(tcon);
+ 		LaowuFeInit(tcon);
+ 	}
+-	dev_info(dev, "dual LCD fb%d 24 MHz DDMA, TV fb%d PAL 13.5 MHz DEBE\n",
+-		 tcon->lcd->node, tcon->tv->node);
++	dev_info(dev, "dual LCD fb%d %lu Hz DDMA, TV fb%d PAL 13.5 MHz DEBE\n",
++		 tcon->lcd->node, clk_get_rate(tcon->sclk0) / tcon->lcd_div,
++		 tcon->tv->node);
+ 	return 0;
+ tvclk:
+ 	clk_disable_unprepare(tcon->sclk1);
+--- a/include/linux/suniv-ddma.h
++++ b/include/linux/suniv-ddma.h
+@@ -5,7 +5,7 @@
+ #include <linux/fb.h>
+ #include <linux/platform_device.h>
+ 
+-int LaowuStart(struct platform_device *pdev, void __iomem *base, bool lcd_only,
++int LaowuStart(struct platform_device *pdev, void __iomem *base, u32 div,
+ 		struct fb_info **out);
+ void LaowuStop(struct fb_info *info);
+ struct fb_info *LaowuTvBuffer(struct device *dev);
+--- a/drivers/staging/shirogane/tcon-ddma.c
++++ b/drivers/staging/shirogane/tcon-ddma.c
+@@ -229,10 +229,10 @@
+ 	unsigned int attempt, i;
+ 	u32 debug;
+ 
+-	/* A 360x640 panel at 24 MHz has a frame time of about 15 ms.
++	/* A frame takes up to 23 ms at 216 MHz / 14.
+ 	 * Ignore the startup interval and vary the sample phase.
+ 	 */
+-	usleep_range(16000, 18000);
++	usleep_range(24000, 26000);
+ 	for (attempt = 0; attempt < 2; attempt++) {
+ 		dmaengine_tx_status(lcd->chan, lcd->cookie, &state);
+ 		debug = readl(lcd->base + TCON_DEBUG);
+@@ -286,7 +286,7 @@
+ }
+ 
+ /* In dual mode sun4i owns the bus, reset, register mapping and PLL. */
+-int LaowuStart(struct platform_device *pdev, void __iomem *base, bool lcd_only,
++int LaowuStart(struct platform_device *pdev, void __iomem *base, u32 div,
+ 		struct fb_info **out)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -304,10 +304,7 @@
+ 		goto free;
+ 	lcd->swap = of_property_read_bool(dev->of_node, "srgn,swap-b-r");
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+-	/* Concurrent VE decoding and DEFE writeback can starve the
+-	 * FIFO at 24 MHz. Keep the original dual-display clock plan.
+-	 */
+-	lcd->div = base ? (lcd_only ? 14 : 9) : DCLK_DIV;
++	lcd->div = div;
+ 	if (base) {
+ 		lcd->base = base;
+ 		lcd->mod = devm_clk_get(dev, "tcon-ch0");
+@@ -425,7 +422,7 @@
+ 
+ static int LcdProbe(struct platform_device *pdev)
+ {
+-	return LaowuStart(pdev, NULL, false, NULL);
++	return LaowuStart(pdev, NULL, DCLK_DIV, NULL);
+ }
+ 
+ void LaowuStop(struct fb_info *info)

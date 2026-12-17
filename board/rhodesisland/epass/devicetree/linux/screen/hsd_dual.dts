@@ -1,3 +1,13 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR X11)
 #include "hsd.dts"
 #include "dual-rgb.dtsi"
+
+/* Leave headroom for LCD FIFO refills while VE, DEFE and TV share DRAM. */
+/ {
+	fragment@7 {
+		target = <&tcon0>;
+		__overlay__ {
+			srgn,ddma-clock-div = <14>;
+		};
+	};
+};

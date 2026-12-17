@@ -55,12 +55,14 @@ struct sun4i_tcon {
 	struct Clock *clk, *tv_parent, *sclk0, *sclk1, *dclk;
 	struct fb_info *lcd, *tv;
 	bool lcd_only;
+	u32 lcd_div;
 };
 static struct Clock bus, ch0, ch1 = {.rate=13500000}, parent, dot;
 static struct fb_info lcd, tv;
-static bool LcdOnly, LcdFallback, LaowuWriteback, attached;
+static bool LcdOnly, LcdFallback, LaowuWriteback, attached, encoder_ready;
 static int result, dot_error, stopped, debe, pal, fe, capture;
 static u32 irq;
+static u32 panel_div, hardware_div;
 
 static struct Clock *GetClock(struct device *dev, const char *name)
 {
@@ -87,7 +89,7 @@ static int LockClock(struct Clock *c, int rate)
 
 #undef readl
 #undef dev_info
-#define readl(p) 9
+#define readl(p) hardware_div
 #define BIT(n) (1U<<(n))
 #define GENMASK(h,l) ((~0U<<(l)) & (~0U>>(31-(h))))
 #define DRM_DEBUG_DRIVER(...) ((void)0)
@@ -95,6 +97,8 @@ static int LockClock(struct Clock *c, int rate)
 #define dev_err(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define of_property_read_bool(node,key) ((node) && !strcmp(key,"srgn,dual-display"))
+#define of_find_property(node,key,p) ((node) && !strcmp(key,"srgn,ddma-clock-div") && panel_div)
+#define of_property_read_u32(node,key,p) (*(p)=panel_div,0)
 #define engine_to_sun4i_backend(e) (&(e)->be)
 #define devm_clk_get GetClock
 #define IS_ERR(p) (!(p))
@@ -105,16 +109,16 @@ static int LockClock(struct Clock *c, int rate)
 #define clk_prepare_enable EnableClock
 #define clk_disable_unprepare(c) assert((c) && --(c)->users==0)
 #define to_platform_device(d) (d)
-#define LaowuStart(d,b,only,out) (assert((only)==LcdOnly && ch0.locks), result ? result : (*(out)=&lcd,0))
+#define LaowuStart(d,b,div,out) (assert((div)==hardware_div && ch0.locks), result ? result : (*(out)=&lcd,0))
 #define LaowuStop(l) (assert(!attached && (l)==&lcd), ++stopped)
 #define LaowuBatteryDetach() (attached=false)
 #define LaowuFeInit(t) (assert((t)->lcd && ++fe==1))
 #define LaowuFeExit(t) (assert((t)->lcd && --fe==0))
 #define LaowuCaptureInit(t) assert(!LcdOnly && ++capture==1)
 #define LaowuCaptureExit(t) assert(!LcdOnly && --capture==0)
-#define LaowuPalInit(t,m) (assert(!LcdOnly), (void)(m), 0)
+#define LaowuPalInit(t,m) (assert(!LcdOnly && !encoder_ready), (void)(m), encoder_ready=true, 0)
 #define sun4i_tcon1_mode_set(t,m) assert(!LcdOnly)
-#define LaowuPalEnable(t,on) do { assert(!LcdOnly); pal+=(on)?1:-1; } while (0)
+#define LaowuPalEnable(t,on) do { assert(encoder_ready); pal=encoder_ready=(on); } while (0)
 #define LaowuTvBuffer(d) (assert(!LcdOnly), &tv)
 #define LaowuPalLayer(e,f) assert(!LcdOnly)
 #define unregister_framebuffer(f) assert(!LcdOnly && (f)==&tv)
@@ -136,7 +140,7 @@ sed -n '/^void sun4i_tcon_enable_vblank(/,/^}/p
 	/^static int StartDrmOutputs(/,/^}/p
 	/^static void LaowuDualStop(/,/^}/p' "$drm/sun4i_tcon.c" >> "$work/test.c"
 cat >> "$work/test.c" <<'C'
-static void CheckRoute(bool only, bool writeback)
+static void CheckRoute(bool only, bool writeback, u32 divider)
 {
 	struct sunxi_engine engine = {{true}};
 	struct device dev = {0};
@@ -151,6 +155,13 @@ static void CheckRoute(bool only, bool writeback)
 	assert(!sun4i_tcon_init_clocks(&dev,&tcon));
 	assert(bus.users && ch0.users && !!tcon.sclk1==!only);
 	stopped=debe=0;
+	hardware_div=only || divider==14 ? 14 : 9;
+	if (!only) {
+		panel_div=1;
+		assert(StartDualLcd(&tcon,&engine)==-EINVAL);
+		assert(!ch0.locks && !parent.locks);
+	}
+	panel_div=divider;
 	result=-ENOMEM;
 	assert(StartDualLcd(&tcon,&engine)==-ENOMEM && !LcdFallback && !debe);
 	assert(!ch0.locks && !parent.locks);
@@ -170,6 +181,11 @@ static void CheckRoute(bool only, bool writeback)
 	result=0;
 	assert(!StartDualLcd(&tcon,&engine) && engine.be.dual && !LcdFallback);
 	assert(ch0.locks && parent.locks==!only && dot.users && tcon.lcd);
+	if (!only) {
+		hardware_div++;
+		assert(StartDrmOutputs(&tcon,&engine)==-ERANGE && !pal && !encoder_ready);
+		hardware_div--;
+	}
 	assert(!StartDrmOutputs(&tcon,&engine));
 	assert(fe==(only || writeback) && capture==(!only && writeback));
 	assert(!!tcon.tv==!only && pal==!only && ch1.users==!only && !debe);
@@ -194,10 +210,12 @@ int main(void)
 		assert(CheckScanout(&fb) == (mode==NORMAL || mode==LATE));
 		assert(samples==(mode==NORMAL ? 33 : 66));
 	}
-	CheckRoute(false,false);
-	CheckRoute(false,true);
-	CheckRoute(true,false);
-	CheckRoute(true,true);
+	CheckRoute(false,false,0);
+	CheckRoute(false,true,0);
+	CheckRoute(false,false,14);
+	CheckRoute(false,true,14);
+	CheckRoute(true,false,0);
+	CheckRoute(true,true,14);
 	return 0;
 }
 C

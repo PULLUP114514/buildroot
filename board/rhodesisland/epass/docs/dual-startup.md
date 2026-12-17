@@ -18,6 +18,6 @@ S16tvbasic 在双屏配置下后台等待 fb1 最多十秒，然后启动 /usr/b
 
 串口执行 lcd-ddma status 可检查帧缓冲和 LCD 状态。用 pidof app_360 与 pidof tv-basic 检查进程，首次向导期间 LCD 运行 quick_start。输入 `echo '?6*7' > /run/tv-basic.in` 应只在电视显示 42。若设备出现较晚可执行 `/etc/init.d/S16tvbasic restart`，不需要重启主应用。
 
-在双屏模式下，`lcd-ddma status` 也会显示设备树中的红蓝交换设置。HSD ST7701 应为 `disabled`，对应 `ctl` 的 bit 23 清零。Laowu 应为 `enabled`，对应 bit 23 置位。可用这两项对照检查实际加载的屏幕配置和 TCON0 控制寄存器。两款屏均应看到 `dclk=24000000`。
+在双屏模式下，`lcd-ddma status` 也会显示设备树中的红蓝交换设置。HSD ST7701 应为 `disabled`，对应 `ctl` 的 bit 23 清零。Laowu 应为 `enabled`，对应 bit 23 置位。可用这两项对照检查实际加载的屏幕配置和 TCON0 控制寄存器。HSD 双屏应看到 `dclk=15428571`，Laowu 双屏应看到 `dclk=24000000`。若偏移随播放变化，参照 [HSD 扫描时钟检查](hsd-dual.md)。
 
 启用回写实验后，root 运行 `lcd-ddma status` 还会显示可读的 `defe_writeback` 和 `debe_capture` 状态。它只读计数器，不会发起抓帧或分配新缓冲。在视频播放中重复执行，比较 [DEFE 的 frames 和 faults](defe-writeback.md)。[DEBE 抓帧](debe-capture.md) 需单独手动触发。
