@@ -1,0 +1,41 @@
+--- a/drivers/gpu/drm/sun4i/sun4i_backend.c
++++ b/drivers/gpu/drm/sun4i/sun4i_backend.c
+@@ -1492,6 +1492,24 @@
+ 	mutex_unlock(&bat_hwc_lock);
+ }
+ 
++/* F1C200s DEBE 5.3.5.1 and 5.3.5.43-54. Output CSC shares the
++ * coefficient registers with the input path. Preserve the low half.
++ * Input channel order is G, R, B. Coefficients are signed Q10, offsets Q4.
++ */
++static void SunivPalCsc(struct regmap *regs)
++{
++	static const u16 coeff[] = {
++		0x0204, 0x0107, 0x0064, 0x0100,
++		0x1ed6, 0x1f68, 0x01c2, 0x0800,
++		0x1e87, 0x01c2, 0x1fb7, 0x0800,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(coeff); i++)
++		regmap_update_bits(regs, SUN4I_BACKEND_YGCOEF_REG(i),
++				   GENMASK(28, 16), (u32)coeff[i] << 16);
++}
++
+ void LaowuPalLayer(struct sunxi_engine *engine, struct fb_info *info)
+ {
+ 	struct regmap *regs = engine->regs;
+@@ -1509,10 +1527,11 @@
+ 	regmap_write(regs, SUN4I_BACKEND_LAYFB_L32ADD_REG(0), addr << 3);
+ 	regmap_write(regs, SUN4I_BACKEND_LAYFB_H4ADD_REG, addr >> 29);
+ 	regmap_write(regs, SUN4I_BACKEND_ATTCTL_REG1(0), SUN4I_BACKEND_LAY_FBFMT_RGB565);
++	SunivPalCsc(regs);
+ 	regmap_write(regs, SUN4I_BACKEND_MODCTL_REG,
+ 		     SUN4I_BACKEND_MODCTL_DEBE_EN | SUN4I_BACKEND_MODCTL_START_CTL |
+-		     SUN4I_BACKEND_MODCTL_ITLMOD_EN | SUN4I_BACKEND_MODCTL_LAY_EN(0));
+-	sun4i_backend_apply_color_correction(engine);
++		     SUN4I_BACKEND_MODCTL_ITLMOD_EN | SUN4I_BACKEND_MODCTL_LAY_EN(0) |
++		     SUN4I_BACKEND_MODCTL_OCSC_EN);
+ 	sun4i_backend_commit(engine);
+ }
+ #endif

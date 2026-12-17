@@ -2,7 +2,7 @@
 
 双屏模式保留原 sun4i-drm 的 card0、面板连接器、四个 plane、GEM/PRIME、原子提交及 LCD 垂直同步。app_360、quick_start 和 system_maintenance 无须切换设备。硬件只有一套 DEBE，TV 端独占它。LCD 的各层改由 ARM 在 atomic_flush 内按 normalized_zpos 从下往上逐行合成，使用缓存行暂存后一次写入 DDMA 的 RGB565 显存。LCD 只使能 TCON0 VBlank，合成结束才挂起翻页事件。TV 不获取 DRM master。
 
-依据 [F1C200s User Manual v1.2](https://linux-sunxi.org/images/5/56/Allwinner_F1C200s_User_Manual_V1.2.pdf) 的 5.1.5.15、5.1.5.28 和 3.2.5.23，TCON0 可选 DMA，TCON1 的数据源不含 DMA。保留 RGB 引脚映射，使用 216 MHz、LCD /9、TV 27 MHz 再 /2。复用 sun4i_tv 的 PAL 625 行模式、suniv DAC 和 DEBE 的 RGB 转 YUV。若时钟、DDMA 或帧缓冲初始化失败，驱动会回收已分配资源并在 dmesg 报错。
+依据 [F1C200s User Manual v1.2](https://linux-sunxi.org/images/5/56/Allwinner_F1C200s_User_Manual_V1.2.pdf) 的 5.1.5.15、5.1.5.28 和 3.2.5.23，TCON0 可选 DMA，TCON1 的数据源不含 DMA。保留 RGB 引脚映射，使用 216 MHz、LCD /9、TV 27 MHz 再 /2。复用 sun4i_tv 的 PAL 625 行模式和 suniv DAC，使用 [F1C 的 DEBE 输出颜色转换](tv-csc.md)。若时钟、DDMA 或帧缓冲初始化失败，驱动会回收已分配资源并在 dmesg 报错。
 
 支持原程序用到的 RGB565、ARGB8888、ARGB1555、C8、NV12，以及 XRGB8888、RGB888。支持源裁剪、屏幕边缘裁剪、最近邻缩放、全局和像素透明度、线性和 Allwinner MB32 NV12。NV12 采用 BT.601 限幅转换，分块缓冲必须有充足的整块填充。C8 沿用 /sys/kernel/debe_palette/palette。只写映射或调色板而不提交 DRM 帧时，变化等下一次提交才会显示。双屏时停用原来直接改写 DEBE 的 panic 图。0038 把电量光标移到 LCD 软件合成路径。
 
